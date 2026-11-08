@@ -53,9 +53,18 @@ Levels never run out. Each level is made from a fixed seed, so level 10 is the s
 
 - Guests order sushi kinds in "waves", so some kinds are wanted early and others late.
 - Later levels put more late sushi on top of the columns, so you must dig and plan.
-- Every level is checked by a solver before you play it, so every level can be won.
-- The belt size is chosen by testing a simple "casual player" bot many times:
-  early levels give a lot of space, later levels give less.
+- **Every level can be won with the golden plate.** A solver plays each level (one sushi per
+  move) and must finish it with at most half of the belt. The belt is then made at least twice
+  that size. The plan the solver found is kept with the level and checked again.
+- Each sushi gets its owner the moment you send it: if two guests want the same kind, it goes
+  to the guest who needs the fewest. A small flag in the guest's shirt colour shows whose sushi
+  it is. The solver uses the same rule, so the game always matches the solver.
+- The way to get the golden plate is to be patient: after each tap, wait until the guests have
+  eaten the sushi with flags, then tap again. The hint (shown after 10 seconds without a tap)
+  follows the golden-plate plan as long as you have followed it too.
+
+Tested: the solver check passes for levels 1–300, and a bot playing the real game this patient
+way won levels 1–100 with the golden plate (with different start times and random pauses).
 
 Your current level and the sound setting are saved in the browser.
 

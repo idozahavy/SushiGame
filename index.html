@@ -597,122 +597,106 @@ const WIN_BOX = [80, 250, 560, 700];
 
 /* =====================================================================
    Level generator + solver
-   Each level is made from a seed, then checked by a quick solver that
-   plays it many times (one sushi per move). The belt size comes from a
-   "casual player" bot, with extra room on early levels.
+   Every level is made from a seed and then solved by a quick solver
+   (one sushi per move). A level is only used if it can be won with the
+   GOLDEN PLATE: the solver must finish it while using at most half of
+   the belt. The plan it finds is kept and checked again.
    ===================================================================== */
-function playout(cols, orders, cap, rng, noise) {
-  const nC = cols.length, ptr = new Array(nC).fill(0);
-  const belt = new Array(TYPE_COUNT).fill(0);
-  let beltN = 0, remaining = 0, qi = 0;
-  for (const o of orders) remaining += o.count;
-  const act = [];
+
+// Model of the game for the solver. Guests eat instantly here; in the real
+// game a player can get the same result by waiting until the belt is calm.
+function startState(cols, orders) {
+  const s = { cols, ptr: new Array(cols.length).fill(0), belt: new Array(TYPE_COUNT).fill(0), beltN: 0, act: [], queue: orders, qi: 0, remaining: 0 };
+  for (const o of orders) s.remaining += o.count;
   for (let i = 0; i < 4; i++) {
-    if (qi < orders.length) { act.push({ type: orders[qi].type, left: orders[qi].count }); qi++; }
-    else act.push(null);
+    if (s.qi < orders.length) { const o = orders[s.qi++]; s.act.push({ type: o.type, left: o.count }); }
+    else s.act.push(null);
   }
-  const need = new Array(TYPE_COUNT);
-  for (let guard = 0; guard < 4000; guard++) {
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (let i = 0; i < 4; i++) {
-        const a = act[i]; if (!a) continue;
-        if (belt[a.type] > 0) { const k = Math.min(belt[a.type], a.left); belt[a.type] -= k; beltN -= k; a.left -= k; remaining -= k; }
+  return s;
+}
+function copyState(s) {
+  return { cols: s.cols, ptr: s.ptr.slice(), belt: s.belt.slice(), beltN: s.beltN, act: s.act.map(a => a && { type: a.type, left: a.left }), queue: s.queue, qi: s.qi, remaining: s.remaining };
+}
+// Guests take the sushi they want. When two guests want the same kind, the
+// sushi goes to the one who needs the fewest (lowest seat on a tie). The real
+// game uses exactly this rule when it gives each sushi an owner (reserve()),
+// so a plan that works here also works in the game.
+function consume(s) {
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let t = 0; t < TYPE_COUNT; t++) {
+      while (s.belt[t] > 0) {
+        let bi = -1;
+        for (let i = 0; i < 4; i++) { const a = s.act[i]; if (a && a.type === t && a.left > 0 && (bi < 0 || a.left < s.act[bi].left)) bi = i; }
+        if (bi < 0) break;
+        const a = s.act[bi];
+        a.left--; s.belt[t]--; s.beltN--; s.remaining--;
         if (a.left === 0) {
-          act[i] = qi < orders.length ? { type: orders[qi].type, left: orders[qi].count } : null;
-          qi++; changed = true;
+          if (s.qi < s.queue.length) { const o = s.queue[s.qi++]; s.act[bi] = { type: o.type, left: o.count }; }
+          else s.act[bi] = null;
+          changed = true;
         }
       }
     }
-    if (remaining === 0) return true;
-    if (beltN >= cap) return false;
-    need.fill(0);
-    for (const a of act) if (a) need[a.type] += a.left;
-    let best = -1, bs = -Infinity;
-    for (let c = 0; c < nC; c++) {
-      const col = cols[c], p = ptr[c];
-      if (p >= col.length) continue;
-      const t = col[p];
-      let s;
-      if (need[t] - belt[t] > 0) s = 100;
-      else {
-        let d = 30;
-        for (let q = p + 1; q < col.length && q < p + 14; q++) { const u = col[q]; if (need[u] - belt[u] > 0) { d = q - p; break; } }
-        s = -d * 10;
-      }
-      s += rng() * noise;
-      if (s > bs) { bs = s; best = c; }
-    }
-    if (best < 0) return false;
-    const t = cols[best][ptr[best]++];
-    belt[t]++; beltN++;
   }
+}
+function wantedNow(s, t) {
+  for (const a of s.act) if (a && a.type === t && a.left > 0) return true;
   return false;
 }
-function solvable(cols, orders, cap) {
-  const r = mulberry32(99991 + cap);
-  for (let k = 0; k < 40; k++) if (playout(cols, orders, cap, r, k === 0 ? 0 : 20 + k * 6)) return true;
-  return false;
-}
-
-// A "casual player": takes a wanted sushi when it sees one, otherwise digs
-// the column where a wanted sushi is closest to the top.
-function casualPlay(cols, orders, cap, rng) {
-  const nC = cols.length, ptr = new Array(nC).fill(0);
-  const belt = new Array(TYPE_COUNT).fill(0);
-  let beltN = 0, remaining = 0, qi = 0;
-  for (const o of orders) remaining += o.count;
-  const act = [];
-  for (let i = 0; i < 4; i++) {
-    if (qi < orders.length) { act.push({ type: orders[qi].type, left: orders[qi].count }); qi++; }
-    else act.push(null);
-  }
-  const need = new Array(TYPE_COUNT);
-  for (let guard = 0; guard < 4000; guard++) {
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (let i = 0; i < 4; i++) {
-        const a = act[i]; if (!a) continue;
-        if (belt[a.type] > 0) { const k = Math.min(belt[a.type], a.left); belt[a.type] -= k; beltN -= k; a.left -= k; remaining -= k; }
-        if (a.left === 0) { act[i] = qi < orders.length ? { type: orders[qi].type, left: orders[qi].count } : null; qi++; changed = true; }
-      }
-    }
-    if (remaining === 0) return true;
-    if (beltN >= cap) return false;
-    need.fill(0);
-    for (const a of act) if (a) need[a.type] += a.left;
-    const fits = [], good = [];
-    for (let c = 0; c < nC; c++) {
-      const p = ptr[c]; if (p >= cols[c].length) continue;
-      fits.push(c);
-      const t = cols[c][p];
-      if (need[t] - belt[t] > 0) good.push(c);
-    }
-    if (!fits.length) return false;
-    let ch;
-    if (good.length && rng() < 0.95) ch = good[Math.floor(rng() * good.length)];
+// pick a column: a wanted sushi first, else the column where a wanted sushi is closest to the top
+function chooseMove(s, rng, noise) {
+  let best = -1, bs = -Infinity;
+  for (let c = 0; c < s.cols.length; c++) {
+    const col = s.cols[c], p = s.ptr[c];
+    if (p >= col.length) continue;
+    let sc;
+    if (wantedNow(s, col[p])) sc = 100;
     else {
-      // same rng calls on every browser, so a level is the same everywhere
-      const keyed = fits.map(c => {
-        let d = 9;
-        for (let q = 1; q < 8 && ptr[c] + q < cols[c].length; q++) { const u = cols[c][ptr[c] + q]; if (need[u] - belt[u] > 0) { d = q; break; } }
-        return { c, k: d + (rng() - 0.5) * 3 };
-      });
-      keyed.sort((x, y) => x.k - y.k || x.c - y.c);
-      ch = keyed[0].c;
+      let d = 30;
+      for (let q = p + 1; q < col.length && q < p + 14; q++) if (wantedNow(s, col[q])) { d = q - p; break; }
+      sc = -d * 10;
     }
-    const t = cols[ch][ptr[ch]++];
-    belt[t]++; beltN++;
+    sc += rng() * noise;
+    if (sc > bs) { bs = sc; best = c; }
   }
-  return false;
+  return best;
 }
-function casualWinRate(cols, orders, cap) {
-  const r = mulberry32(4242 + cap);
-  let w = 0; const N = 60;
-  for (let i = 0; i < N; i++) if (casualPlay(cols, orders, cap, r)) w++;
-  return w / N;
+function applyMove(s, c) {
+  const t = s.cols[c][s.ptr[c]++];
+  s.belt[t]++; s.beltN++;
+}
+// one try; returns the list of columns to tap, or null
+function playout(s0, cap, rng, noise) {
+  const s = copyState(s0), moves = [];
+  for (let guard = 0; guard < 4000; guard++) {
+    consume(s);
+    if (s.remaining === 0) return moves;
+    if (s.beltN >= cap) return null;
+    const c = chooseMove(s, rng, noise);
+    if (c < 0) return null;
+    moves.push(c);
+    applyMove(s, c);
+  }
+  return null;
+}
+// a plan that never puts more than "cap" sushi on the belt, or null
+function solve(s0, cap) {
+  const r = mulberry32(99991 + cap);
+  for (let k = 0; k < 40; k++) { const m = playout(s0, cap, r, k === 0 ? 0 : 20 + k * 6); if (m) return m; }
+  return null;
+}
+// replay a plan and check it is valid with this much belt space
+function planWorks(s0, moves, cap) {
+  const s = copyState(s0);
+  for (const c of moves) {
+    consume(s);
+    if (s.beltN >= cap || s.ptr[c] >= s.cols[c].length) return false;
+    applyMove(s, c);
+  }
+  consume(s);
+  return s.remaining === 0;
 }
 
 function levelParams(n) {
@@ -726,12 +710,12 @@ function levelParams(n) {
     beta: 0.38 + 0.27 * k,    // how often sushi needed late sit on top
     spread: 0.1,              // how tightly each kind is ordered in "waves"
     noise: 0.12,
-    winRate: 0.95 - 0.37 * k, // casual player win rate at the chosen belt size
-    extra: n === 1 ? 6 : n === 2 ? 4 : n === 3 ? 3 : n < 15 ? 2 : 1,
+    room: n <= 3 ? 3 : n <= 8 ? 2 : n <= 15 ? 1 : 0, // extra space for the golden plate
+    minCap: n <= 3 ? 24 : n <= 6 ? 20 : 14,          // early levels: a roomy, busy-looking belt
   };
 }
 
-function buildLevel(n, P, attempt) {
+function buildLevel(n, P, attempt, beta) {
   const rng = mulberry32(n * 7919 + attempt * 104729 + 17);
   const typeIds = shuffle(rng, [0, 1, 2, 3, 4, 5, 6, 7, 8]).slice(0, P.types);
   // Guests order each kind in "waves": every kind has a time in the level when it is popular.
@@ -753,7 +737,7 @@ function buildLevel(n, P, attempt) {
     while (left > 0) {
       const roll = rng();
       const s = Math.min(left, roll < 0.3 ? 1 : roll < 0.75 ? 2 : 3);
-      chunks.push({ type: o.type, size: s, time: (1 - P.beta) * x + P.beta * (1 - x) + gauss(rng) * P.noise });
+      chunks.push({ type: o.type, size: s, time: (1 - beta) * x + beta * (1 - x) + gauss(rng) * P.noise });
       left -= s;
     }
   });
@@ -768,26 +752,27 @@ function buildLevel(n, P, attempt) {
   return { cols, orders: orders.map(o => ({ type: o.type, count: o.count })), total };
 }
 
+const MAX_CAP = 40; // the belt has room for at most 40 plates
 function generateLevel(n) {
   const P = levelParams(n);
-  let fallback = null;
-  for (let attempt = 0; attempt < 40; attempt++) {
-    const { cols, orders, total } = buildLevel(n, P, attempt);
-    if (!solvable(cols, orders, 40)) continue;
-    // smallest belt the strong solver can win with
-    let lo = 3, hi = 40;
-    while (lo < hi) { const mid = (lo + hi) >> 1; if (solvable(cols, orders, mid)) hi = mid; else lo = mid + 1; }
-    const best = lo;
-    if (!fallback) fallback = { n, cols, orders, total, cap: 40 };
-    // smallest belt a casual player wins with often enough
-    if (casualWinRate(cols, orders, 40) < P.winRate) continue;
-    lo = best; hi = 40;
-    while (lo < hi) { const mid = (lo + hi) >> 1; if (casualWinRate(cols, orders, mid) >= P.winRate) hi = mid; else lo = mid + 1; }
-    const floor = n <= 3 ? 24 : n <= 6 ? 20 : 14; // early levels: a roomy, busy-looking belt
-    const cap = Math.min(40, Math.max(floor, best + 2, lo + P.extra));
-    return { n, cols, orders, total, cap };
+  for (let attempt = 0; attempt < 400; attempt++) {
+    // if a seed does not fit, later attempts mix a little less until one does
+    const beta = Math.max(0, P.beta - attempt * 0.01);
+    const { cols, orders, total } = buildLevel(n, P, attempt, beta);
+    const s0 = startState(cols, orders);
+    const halfMax = MAX_CAP / 2;
+    if (!solve(s0, halfMax)) continue;
+    // the smallest belt the solver can finish with
+    let lo = 1, hi = halfMax;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (solve(s0, mid)) hi = mid; else lo = mid + 1; }
+    const need = lo, plan = solve(s0, need);
+    // the belt is at least twice that, so half the belt is always enough for the golden plate
+    const half = Math.min(halfMax, Math.max(need + P.room, P.minCap / 2));
+    const cap = half * 2;
+    if (!plan || !planWorks(s0, plan, half)) continue; // double check
+    return { n, cols, orders, total, cap, need, plan };
   }
-  return fallback;
+  throw new Error('No level found for level ' + n);
 }
 
 /* =====================================================================
@@ -860,11 +845,14 @@ function newGame(n, autoStart) {
   level = n;
   G = {
     n, cap: L.cap, total: L.total,
+    plan: L.plan, // a known way to win with the golden plate (used by tests)
     cols: L.cols.map(items => ({ items: items.map(t => ({ t, oy: 0, vy: 0, delay: 0 })), shake: 0 })),
     slots: new Array(L.cap).fill(null),
     spacing: LEN / L.cap,
-    queue: L.orders.map(o => ({ type: o.type, count: o.count, left: o.count })),
-    seats: SEATS.map((pos, i) => ({ pos, st: 'empty', t: -0.25 * i, cust: null, order: null, eat: 0, pop: 0, waitT: 0, stack: { n: 0, incoming: 0, bounce: 0, color: PLATE_COLORS[5] } })),
+    queue: L.orders.map(o => ({ type: o.type, count: o.count, left: o.count, unres: o.count })),
+    // line = this seat's guest now plus guests already booked for it; each has an order
+    seats: SEATS.map((pos, i) => ({ pos, st: 'empty', t: -0.25 * i, cust: null, order: null, line: [], eat: 0, pop: 0, waitT: 0, stack: { n: 0, incoming: 0, bounce: 0, color: PLATE_COLORS[5] } })),
+    planIdx: 0, planOk: true,
     served: 0, peak: 0, stars: 0, starsShown: 0,
     flyers: [], particles: [], rings: [],
     phase: autoStart ? 'play' : 'ready', phaseT: 0,
@@ -874,9 +862,56 @@ function newGame(n, autoStart) {
     perfect: true, perfectLost: 0, perfectShown: false,
     finale: null, flash: 0,
   };
+  for (const seat of G.seats) bookNext(seat);
   if (layers) layers.grid = makeGridLayer();
 }
 function setPhase(p) { G.phase = p; G.phaseT = 0; }
+
+/* Each sushi gets its owner the moment it is sent, with the same rule as the
+   solver (consume): the guest who needs the fewest of that kind. When all
+   sushi of an order have owners, the next order from the queue is booked for
+   that seat right away. So the game always matches the solver's model. */
+function bookNext(seat) {
+  if (G.queue.length) seat.line.push({ order: G.queue.shift(), cust: makePerson() });
+}
+function openEntry(seat) {
+  for (const e of seat.line) if (e.order.unres > 0) return e;
+  return null;
+}
+function reserve() {
+  const g = G;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let t = 0; t < TYPE_COUNT; t++) {
+      for (;;) {
+        const it = g.slots.find(x => x && x.type === t && x.owner < 0);
+        if (!it) break;
+        let bi = -1, be = null;
+        for (let i = 0; i < 4; i++) {
+          const e = openEntry(g.seats[i]);
+          if (e && e.order.type === t && (!be || e.order.unres < be.order.unres)) { bi = i; be = e; }
+        }
+        if (bi < 0) break;
+        it.owner = bi; it.entry = be;
+        be.order.unres--;
+        if (be.order.unres === 0) { bookNext(g.seats[bi]); changed = true; }
+      }
+    }
+  }
+}
+// the game as the solver sees it
+function realModel() {
+  const g = G;
+  const cols = g.cols.map(c => c.items.map(i => i.t));
+  const belt = new Array(TYPE_COUNT).fill(0);
+  let beltN = 0;
+  for (const it of g.slots) if (it && it.owner < 0) { belt[it.type]++; beltN++; }
+  const act = g.seats.map(st => { const e = openEntry(st); return e ? { type: e.order.type, left: e.order.unres } : null; });
+  const queue = g.queue.map(o => ({ type: o.type, count: o.count }));
+  const remaining = queue.reduce((a, o) => a + o.count, 0) + act.reduce((a, x) => a + (x ? x.left : 0), 0);
+  return { cols, ptr: cols.map(() => 0), belt, beltN, act, queue, qi: 0, remaining };
+}
 
 function beltUsed() { let n = 0; for (const s of G.slots) if (s) n++; return n; }
 function toast(msg) { toastMsg = msg; toastT = 1.8; }
@@ -905,7 +940,9 @@ function tapColumn(ci) {
     if (cost < bestCost) { bestCost = cost; best = i; }
   }
   const it = col.items.shift();
-  g.slots[best] = { type: it.t, landed: false, land: 0 };
+  g.slots[best] = { type: it.t, landed: false, land: 0, owner: -1, entry: null };
+  reserve();
+  if (g.planOk && g.plan[g.planIdx] === ci) g.planIdx++; else g.planOk = false;
   g.flyers.push({ kind: 'belt', type: it.t, slot: best, t: 0, dur: 0.55, x0: colX(ci), y0: rowY(0) + it.oy - hoverZ(ci) });
   col.items.forEach((o, j) => { o.oy += GRID.cellH; o.delay = Math.max(o.delay, j * 0.022); });
   g.chefJump = 0.45; g.idle = 0; g.taps++;
@@ -1002,42 +1039,20 @@ function payStep(seat, k, dt) {
   } else { seat.st = 'out'; seat.t = 0; }
 }
 
-function needCounts() {
-  const g = G, need = new Array(TYPE_COUNT).fill(0);
-  for (const s of g.seats) if ((s.st === 'on' || s.st === 'in') && s.order) need[s.order.type] += s.order.left;
-  for (const it of g.slots) if (it) need[it.type]--;
-  return need;
-}
+// the hint follows the golden-plate plan while the player keeps to it
 function hintColumn() {
   const g = G;
   if (beltUsed() >= g.cap) return -1;
-  const need = needCounts();
-  let best = -1, bs = -Infinity;
-  g.cols.forEach((col, i) => {
-    if (!col.items.length) return;
-    const t = col.items[0].t;
-    let s;
-    if (need[t] > 0) s = 100;
-    else {
-      let d = 30;
-      for (let q = 1; q < Math.min(col.items.length, 12); q++) if (need[col.items[q].t] > 0) { d = q; break; }
-      s = -d * 10;
-    }
-    if (s > bs) { bs = s; best = i; }
-  });
-  return best;
+  if (g.planOk && g.planIdx < g.plan.length) return g.plan[g.planIdx];
+  return chooseMove(realModel(), () => 0, 0);
 }
 
+// stuck: no sushi on the belt has an owner (nobody will eat anything) and you cannot send more
 function checkStuck(dt) {
   const g = G;
-  const settled = !g.flyers.some(f => f.kind === 'belt') &&
-    g.seats.every(s => s.st === 'on' || (s.st === 'empty' && !g.queue.length));
-  if (!settled) { g.stuckT = 0; return; }
-  const want = new Set();
-  for (const s of g.seats) if (s.st === 'on') want.add(s.order.type);
-  const beltOK = g.slots.some(it => it && want.has(it.type));
+  if (g.flyers.some(f => f.kind === 'belt') || g.slots.some(it => it && it.owner >= 0)) { g.stuckT = 0; return; }
   const moveOK = beltUsed() < g.cap && g.cols.some(col => col.items.length);
-  if (!beltOK && !moveOK) { g.stuckT += dt; if (g.stuckT > 0.9) lose(); }
+  if (!moveOK) { g.stuckT += dt; if (g.stuckT > 0.9) lose(); }
   else g.stuckT = 0;
 }
 
@@ -1129,15 +1144,15 @@ function update(realDt) {
     }
   }
 
-  // guests grab the sushi they want as it passes
+  // guests take their own sushi (the ones with their flag) as it passes
   if (g.phase === 'play') {
     for (let i = 0; i < g.slots.length; i++) {
       const it = g.slots[i];
-      if (!it || !it.landed) continue;
+      if (!it || !it.landed || it.owner < 0) continue;
       const s0 = i * g.spacing + prevOff, s1 = i * g.spacing + beltOff;
-      for (let k = 0; k < 4; k++) {
-        const seat = g.seats[k];
-        if (seat.st !== 'on' || seat.order.type !== it.type || seat.order.left <= 0) continue;
+      {
+        const k = it.owner, seat = g.seats[k];
+        if (seat.st !== 'on' || seat.order !== it.entry.order || seat.order.left <= 0) continue;
         const gp = seat.pos.grab;
         const m = Math.floor((s1 - gp) / LEN);
         if (gp + m * LEN > s0) {
@@ -1155,7 +1170,6 @@ function update(realDt) {
           if (last) { g.finale = { t: 0, seat: k, hitAt: -1, released: false }; sfx('whoosh'); }
           else if (g.combo >= 3) floatText(360, 410, 'Combo x' + g.combo, '#ffe066', 34);
           if (seat.order.left === 0) { seat.st = 'done'; seat.t = 0; seat.doneWait = seat.waitT; }
-          break;
         }
       }
     }
@@ -1169,8 +1183,8 @@ function update(realDt) {
     if (seat.st === 'empty') {
       if (g.phase === 'play') {
         seat.t += dt;
-        if (seat.t >= 0.35 && g.queue.length) {
-          seat.order = g.queue.shift(); seat.cust = makePerson(); seat.st = 'in'; seat.t = 0;
+        if (seat.t >= 0.35 && seat.line.length) {
+          seat.order = seat.line[0].order; seat.cust = seat.line[0].cust; seat.st = 'in'; seat.t = 0;
           seat.waitT = 0; seat.thanked = false; seat.tipped = false; seat.tip = 0;
           sfx('whoosh');
         }
@@ -1183,7 +1197,7 @@ function update(realDt) {
       const busy = g.flyers.some(f => (f.kind === 'cust' || f.kind === 'plate') && f.seat === k);
       if (!busy && !hold) payStep(seat, k, dt);
     } else if (seat.st === 'out') {
-      seat.t += dt; if (seat.t >= 0.6) { seat.st = 'empty'; seat.t = 0; seat.cust = null; seat.order = null; }
+      seat.t += dt; if (seat.t >= 0.6) { seat.st = 'empty'; seat.t = 0; seat.cust = null; seat.order = null; seat.line.shift(); }
     }
   });
 
@@ -1654,7 +1668,7 @@ function drawPlateShape(x, y, rx, ry, th, rim, gold) {
   ellipse(ctx, x, y, rx * 0.92, ry * 0.92); ctx.stroke();
   ellipse(ctx, x, y + ry * 0.08, rx * 0.6, ry * 0.6); ctx.fillStyle = gold ? 'rgba(255,240,170,0.65)' : '#e9eef3'; ctx.fill();
 }
-function drawPlate(type, wx, wy, land) {
+function drawPlate(type, wx, wy, land, flag) {
   const p = proj(wx, wy, BELT_Z), s = p.s;
   const rx = PLATE_R * s, ry = rx * CAM.a * s, th = 5 * s;
   drawShadow(p.x, p.y + th + 2, rx * 2.6, ry * 2.8, 0.45);
@@ -1666,6 +1680,13 @@ function drawPlate(type, wx, wy, land) {
   ctx.translate(p.x, p.y + ry * 0.15);
   ctx.scale(sx, sy);
   drawBody('item', type, 0, -size * 0.34, size);
+  if (flag) { // a toothpick flag in the shirt colour of the guest this sushi is for
+    const fx = size * 0.22, fy = -size * 0.42, h = size * 0.62;
+    ctx.strokeStyle = '#8a5a2b'; ctx.lineWidth = Math.max(1, 2.2 * s);
+    ctx.beginPath(); ctx.moveTo(fx, fy); ctx.lineTo(fx + h * 0.12, fy - h); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(fx + h * 0.12, fy - h); ctx.lineTo(fx + h * 0.12 + h * 0.62, fy - h * 0.82); ctx.lineTo(fx + h * 0.1, fy - h * 0.6); ctx.closePath();
+    ctx.fillStyle = flag; ctx.fill(); ctx.lineWidth = Math.max(1, 1.4 * s); ctx.strokeStyle = 'rgba(0,0,0,0.3)'; ctx.stroke();
+  }
   ctx.restore();
 }
 // empty plates stacked on the counter in front of a guest
@@ -1697,7 +1718,7 @@ function drawBelt() {
   const list = [];
   for (let i = 0; i < g.cap; i++) { const it = g.slots[i]; if (it && it.landed) list.push({ it, b: beltWorld(i * sp + beltOff) }); }
   list.sort((u, v) => u.b.y - v.b.y);
-  for (const { it, b } of list) drawPlate(it.type, b.x, b.y, it.land);
+  for (const { it, b } of list) drawPlate(it.type, b.x, b.y, it.land, it.entry ? it.entry.cust.shirt : null);
   // landing / pickup rings
   for (const r of g.rings) {
     const t = r.t / 0.45, p = proj(r.wx, r.wy, BELT_Z), rad = (PLATE_R + 26 * easeOutCubic(t)) * p.s;
@@ -1809,7 +1830,7 @@ function drawHint() {
   const show = (g.n === 1 && g.taps < 3 && g.idle > 1.2) || g.idle > 10;
   if (!show) return;
   const ci = hintColumn();
-  if (ci < 0) return;
+  if (ci < 0 || !g.cols[ci].items.length) return;
   const x = colX(ci), y = rowY(0) + g.cols[ci].items[0].oy - hoverZ(ci);
   const p = (time * 1.6) % 1;
   ctx.save();
@@ -2274,7 +2295,7 @@ const hot = window.claude && window.claude.hot;
 if (hot && hot.ready) hot.ready(start); else start((hot && hot.data) || {});
 
 // Small test hook (used by automated checks)
-window.__sushiBelt = { body, get game() { return G; }, tapColumn, newGame, generateLevel, hintColumn, startPlay, step: update, draw: render, beltUsed };
+window.__sushiBelt = { body, solve, planWorks, startState, copyState, consume, applyMove, realModel, get game() { return G; }, tapColumn, newGame, generateLevel, hintColumn, startPlay, step: update, draw: render, beltUsed };
 })();
 </script>
 </body>
