@@ -5,7 +5,7 @@ It runs in the browser. No install, no build step: it is one file, `index.html`.
 
 ## How to play
 
-1. Tap a column. The top sushi of one kind (the light group) jump onto the belt.
+1. Tap a column. Its top sushi (the one that floats a little) jumps onto the belt. One tap = one sushi.
 2. Guests sit around the belt. Each guest shows what they want and how many.
    When that sushi passes them, they take it.
 3. The belt has limited space (`Belt 12 / 30`). Sushi that nobody wants stays on the belt.
@@ -14,6 +14,17 @@ It runs in the browser. No install, no build step: it is one file, `index.html`.
 5. Serve all dishes to win the level. You get more stars if you keep the belt emptier.
 
 Keyboard: `1`–`5` tap a column, `R` restarts the level, `M` turns sound on or off, `Enter` presses the button on a panel.
+
+## What it looks like
+
+The restaurant is drawn in 2.5D: a simple perspective camera makes the far side of the counter
+smaller, the kitchen sits lower than the belt, and plates lie flat on the belt.
+Sushi have thickness, light and soft shadows. When you tap, the sushi jumps toward the camera,
+flips once in the air and lands on a plate with a small bounce. Guests rise up from behind the
+counter, chomp their food, and leave with a happy hop.
+
+Small rewards: a rising sound when you serve several dishes in a row (combo), a short phone
+vibration on Android, popping counters, buttons that press in, stars that fly in when you win.
 
 ## Run it
 
