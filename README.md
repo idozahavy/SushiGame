@@ -13,6 +13,20 @@ It runs in the browser. No install, no build step: it is one file, `index.html`.
 4. The **NEXT** sign shows what the next guests will order. Use it to plan.
 5. Serve all dishes to win the level. You get more stars if you keep the belt emptier.
 
+### Coins, tips and golden plates
+
+- When a guest takes a sushi, the empty plate hops onto a **plate stack** in front of them.
+  Plate colours show the sushi kind (yellow = egg, red = salmon roe, pink = octopus, and so on).
+- When the guest is done, every plate turns into **5 coins** that fly to the coin counter.
+- **Tips:** the ring around an order bubble is the tip timer. Finish the order while it is
+  green for a big tip (3 coins per dish), orange for a small tip (1 per dish), later for no tip.
+- **Golden plate:** keep the belt at most half full (the yellow mark on the belt bar) for the
+  whole level. The plate next to the bar stays gold while you can still get it. Reward: +25 coins.
+- **Golden finish:** the last dish of each level plays in slow motion, the camera zooms in,
+  and it ends with a golden flash.
+
+Coins and golden plates are saved in the browser.
+
 Keyboard: `1`–`5` tap a column, `R` restarts the level, `M` turns sound on or off, `Enter` presses the button on a panel.
 
 ## What it looks like

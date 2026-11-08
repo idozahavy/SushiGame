@@ -521,6 +521,11 @@ const FACE_Z = -58;      // height of the counter's front face
 const COUNTER_OUT = BELT.half + 44;
 const RIM_IN = -BELT.half - 18;
 const PLATE_R = 23;
+const PLATE_TH = 6;       // height of one plate in a stack
+// plate colour for each sushi kind (also helps to see the kinds on the belt)
+const PLATE_COLORS = ['#f2b705', '#d62828', '#e75a9b', '#f77f00', '#2a9d8f', '#3c78c4', '#6a4c93', '#4caf50', '#8d5524'];
+const PLATE_COIN = 5;     // coins for each eaten plate
+const PERFECT_BONUS = 25; // coins for a golden plate
 const WALL_WY = -250;
 
 // position + direction on the belt centre line at distance s
@@ -580,11 +585,15 @@ const SEATS = [
   let hx, hy, sc;
   if (st.back) { const p = proj(st.wx, -185, 78); hx = p.x; hy = p.y; sc = p.s * 1.08; }
   else { hx = proj(st.wx, 640, 0).x; hy = 668; sc = 1.02; }
-  return Object.assign(st, { grab, hx, hy, sc, bx: hx + st.side * (st.back ? 98 : 116), by: hy - (st.back ? 26 : 30) });
+  // plate stack on the counter in front of the guest
+  const swx = st.back ? st.wx + st.side * 50 : st.wx, swy = st.back ? -123 : 605;
+  return Object.assign(st, { grab, hx, hy, sc, swx, swy, bx: hx + st.side * (st.back ? 98 : 116), by: hy - (st.back ? 18 : 30) });
 });
 
 const GRID = { x: 46, w: 628, top: 812, bottom: 1240, cellH: 52, item: 50, panelTop: 752 };
 const CAP_BAR = { x: 170, y: 764, w: 380, h: 36 };
+const COIN_HUD = { x: 300, y: 46 };
+const WIN_BOX = [80, 250, 560, 700];
 
 /* =====================================================================
    Level generator + solver
@@ -784,7 +793,7 @@ function generateLevel(n) {
 /* =====================================================================
    Sound (tiny synth, starts after the first tap) + phone buzz
    ===================================================================== */
-let actx = null;
+let actx = null, lastCoinSfx = 0;
 let muted = load('muted', '0') === '1';
 function ensureAudio() {
   if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { actx = null; } }
@@ -817,6 +826,18 @@ function sfx(name, v) {
     case 'lose': tone(392, 0.3, 'triangle', 0.12, 330); tone(311, 0.45, 'triangle', 0.12, 196, 0.28); break;
     case 'click': tone(600, 0.06, 'sine', 0.08); break;
     case 'whoosh': tone(900, 0.18, 'sine', 0.04, 300); break;
+    case 'clink': tone(2100, 0.05, 'triangle', 0.05); tone(2900, 0.05, 'sine', 0.03, null, 0.015); break;
+    case 'coin': {
+      const now = performance.now();
+      if (now - lastCoinSfx < 35) break;
+      lastCoinSfx = now;
+      const f = 1180 * Math.pow(2, Math.min(v || 0, 14) / 24);
+      tone(f, 0.07, 'square', 0.03); tone(f * 1.5, 0.14, 'sine', 0.05, null, 0.04); break;
+    }
+    case 'tip': [988, 1319, 1568].forEach((f, i) => tone(f, 0.14, 'triangle', 0.08, null, i * 0.07)); break;
+    case 'crack': tone(320, 0.14, 'sawtooth', 0.04, 110); break;
+    case 'finale': [523, 659, 784, 1047].forEach(f => tone(f, 0.9, 'triangle', 0.07)); tone(2093, 0.6, 'sine', 0.04, 1568, 0.05); break;
+    case 'perfect': [784, 988, 1175, 1568, 1976].forEach((f, i) => tone(f, 0.2, 'triangle', 0.08, null, i * 0.06)); break;
   }
 }
 function buzz(ms) { try { if (!muted && navigator.vibrate) navigator.vibrate(ms); } catch (e) { /* ignore */ } }
@@ -825,6 +846,8 @@ function buzz(ms) { try { if (!muted && navigator.vibrate) navigator.vibrate(ms)
    Game state
    ===================================================================== */
 let level = Math.max(1, parseInt(load('level', '1'), 10) || 1);
+let coins = Math.max(0, parseInt(load('coins', '0'), 10) || 0);
+let golden = Math.max(0, parseInt(load('golden', '0'), 10) || 0);
 let G = null;
 let beltOff = 0;
 let toastMsg = '', toastT = 0;
@@ -841,12 +864,15 @@ function newGame(n, autoStart) {
     slots: new Array(L.cap).fill(null),
     spacing: LEN / L.cap,
     queue: L.orders.map(o => ({ type: o.type, count: o.count, left: o.count })),
-    seats: SEATS.map((pos, i) => ({ pos, st: 'empty', t: -0.25 * i, cust: null, order: null, eat: 0, pop: 0 })),
+    seats: SEATS.map((pos, i) => ({ pos, st: 'empty', t: -0.25 * i, cust: null, order: null, eat: 0, pop: 0, waitT: 0, stack: { n: 0, incoming: 0, bounce: 0, color: PLATE_COLORS[5] } })),
     served: 0, peak: 0, stars: 0, starsShown: 0,
     flyers: [], particles: [], rings: [],
     phase: autoStart ? 'play' : 'ready', phaseT: 0,
     endT: 0, stuckT: 0, idle: 0, taps: 0, chefJump: 0,
     shake: 0, servedPop: 0, combo: 0, comboT: 0, barShown: 0,
+    coinsLevel: 0, platesLevel: 0, tipsLevel: 0, coinPop: 0,
+    perfect: true, perfectLost: 0, perfectShown: false,
+    finale: null, flash: 0,
   };
   if (layers) layers.grid = makeGridLayer();
 }
@@ -907,12 +933,74 @@ function win() {
   setPhase('win');
   const r = g.peak / g.cap;
   g.stars = r <= 0.6 ? 3 : r <= 0.85 ? 2 : 1;
+  if (g.perfect) {
+    g.coinsLevel += PERFECT_BONUS;
+    coins += PERFECT_BONUS; save('coins', coins);
+    golden++; save('golden', golden);
+  }
   const best = parseInt(load('level', '1'), 10) || 1;
   if (g.n + 1 > best) save('level', g.n + 1);
   sfx('win'); buzz(30);
   burst(360, 360, 80, 'conf', ['#ff5a5f', '#ffb02e', '#43b649', '#3fa7d6', '#8f6ad8', '#ffffff'], 560);
 }
 function lose() { setPhase('lose'); sfx('lose'); buzz(60); }
+
+// where the next plate goes on a guest's stack
+function stackTop(k, n) {
+  const P = G.seats[k].pos, b = proj(P.swx, P.swy, 0);
+  return { x: b.x, y: b.y - n * PLATE_TH * b.s, s: b.s };
+}
+function tipFastTime(seat) { return 4 + 1.5 * seat.order.count; }
+
+// the last dish lands: golden flash and a burst
+function finaleHit(seat) {
+  const g = G;
+  if (!g.finale) return;
+  g.finale.hitAt = g.finale.t;
+  g.flash = 0.6; g.shake = 0.2;
+  sfx('finale'); buzz(50);
+  burst(seat.pos.hx, seat.pos.hy, 36, 'spark', ['#ffe066', '#fff6c2', '#ffc934', '#ffffff'], 420);
+  burst(seat.pos.hx, seat.pos.hy, 30, 'conf', ['#ffd23f', '#ffb02e', '#fff1a8'], 420);
+  floatText(360, 430, 'All served!', '#ffe066', 50);
+}
+
+// a guest who has eaten everything: count the plates into coins, then tip, then leave
+function payStep(seat, k, dt) {
+  const g = G, P = seat.pos;
+  if (!seat.thanked) {
+    seat.thanked = true; seat.payT = 0.35; seat.payIdx = 0;
+    sfx('order'); buzz(15);
+    floatText(P.hx, P.hy - 64, pick(Math.random, ['Yum!', 'Thanks!', 'So good!', 'Yummy!']), '#ffffff');
+    burst(P.hx, P.hy - 20, 12, 'heart', ['#ff4d6d', '#ff8fa8', '#ffb3c1'], 170);
+    const fast = tipFastTime(seat);
+    seat.tip = seat.doneWait <= fast ? 3 * seat.order.count : seat.doneWait <= fast * 2 ? seat.order.count : 0;
+  }
+  seat.t += dt;
+  seat.payT -= dt;
+  if (seat.payT > 0) return;
+  if (seat.stack.n > 0) {
+    const top = stackTop(k, seat.stack.n - 1);
+    seat.stack.n--;
+    g.coinsLevel += PLATE_COIN; g.platesLevel += PLATE_COIN;
+    g.flyers.push({ kind: 'coin', t: 0, dur: 0.55, x0: top.x, y0: top.y, value: PLATE_COIN, pitch: seat.payIdx++ });
+    burst(top.x, top.y, 3, 'spark', ['#ffe066', '#ffffff'], 90);
+    seat.payT = 0.11;
+  } else if (!seat.tipped) {
+    seat.tipped = true;
+    if (seat.tip > 0) {
+      g.coinsLevel += seat.tip; g.tipsLevel += seat.tip;
+      const fastTip = seat.tip >= 3 * seat.order.count;
+      floatText(P.hx, P.hy - 100, (fastTip ? 'Fast! Tip +' : 'Tip +') + seat.tip, '#ffe066', 30);
+      const n = Math.min(6, seat.tip), each = Math.floor(seat.tip / n);
+      for (let i = 0; i < n; i++) {
+        const v = i < n - 1 ? each : seat.tip - each * (n - 1);
+        g.flyers.push({ kind: 'coin', t: -i * 0.07, dur: 0.6, x0: P.hx + (Math.random() - 0.5) * 40, y0: P.hy - 10, value: v, pitch: 8 + i });
+      }
+      sfx('tip');
+      seat.payT = 0.7;
+    } else seat.payT = 0.25;
+  } else { seat.st = 'out'; seat.t = 0; }
+}
 
 function needCounts() {
   const g = G, need = new Array(TYPE_COUNT).fill(0);
@@ -956,15 +1044,31 @@ function checkStuck(dt) {
 /* =====================================================================
    Update
    ===================================================================== */
-function update(dt) {
-  time += dt;
+function update(realDt) {
   const g = G;
-  g.phaseT += dt;
+  // golden finish: everything slows down around the last dish
+  let ts = 1;
+  if (g.finale) {
+    const F = g.finale;
+    F.t += realDt;
+    if (F.hitAt < 0) ts = lerp(1, 0.28, clamp(F.t / 0.2, 0, 1));
+    else {
+      ts = lerp(0.28, 1, clamp((F.t - F.hitAt - 0.35) / 0.5, 0, 1));
+      if (F.t - F.hitAt > 1.3) F.released = true;
+    }
+  }
+  const dt = realDt * ts;
+  time += dt;
+  g.phaseT += realDt;
+  g.flash = Math.max(0, g.flash - realDt);
+  g.coinPop = Math.max(0, g.coinPop - realDt);
+  g.perfectLost = Math.max(0, g.perfectLost - realDt);
+  toastT = Math.max(0, toastT - realDt);
   const prevOff = beltOff;
   beltOff += BELT_SPEED * dt;
 
   if (pressed) {
-    pressed.t -= dt;
+    pressed.t -= realDt;
     if (pressed.t <= 0) { const a = pressed.action; pressed = null; a(); return; }
   }
 
@@ -980,15 +1084,21 @@ function update(dt) {
     }
   }
   g.chefJump = Math.max(0, g.chefJump - dt);
-  g.shake = Math.max(0, g.shake - dt);
+  g.shake = Math.max(0, g.shake - realDt);
   g.servedPop = Math.max(0, g.servedPop - dt);
   g.comboT -= dt; if (g.comboT <= 0) g.combo = 0;
-  toastT = Math.max(0, toastT - dt);
   g.barShown += (beltUsed() - g.barShown) * Math.min(1, dt * 10);
   for (const it of g.slots) if (it && it.land > 0) it.land = Math.max(0, it.land - dt);
+  for (const s of g.seats) s.stack.bounce = Math.max(0, s.stack.bounce - dt);
 
-  // flying sushi
-  for (const f of g.flyers) f.t += dt;
+  // flying things
+  for (const f of g.flyers) {
+    f.t += dt;
+    if (f.golden && f.t > 0 && Math.random() < 0.7) { // golden sparkle trail
+      const q = custFlyerPos(f);
+      burst(q.x, q.y, 1, 'spark', ['#ffe066', '#fff6c2', '#ffffff'], 60);
+    }
+  }
   const done = g.flyers.filter(f => f.t >= f.dur);
   if (done.length) {
     g.flyers = g.flyers.filter(f => f.t < f.dur);
@@ -1001,11 +1111,20 @@ function update(dt) {
         const p = proj(b.x, b.y, BELT_Z);
         burst(p.x, p.y - 8, 4, 'spark', ['#ffffff', '#fff2b0'], 120);
         sfx('land');
+      } else if (f.kind === 'plate') {
+        const st = g.seats[f.seat].stack;
+        st.n++; st.incoming = Math.max(0, st.incoming - 1); st.bounce = 0.25;
+        sfx('clink');
+      } else if (f.kind === 'coin') {
+        coins += f.value; save('coins', coins);
+        g.coinPop = 0.25;
+        sfx('coin', f.pitch);
       } else {
         const seat = g.seats[f.seat];
         seat.eat = 0.35; seat.pop = 0.3;
         burst(seat.pos.hx, seat.pos.hy + 10, 3, 'heart', ['#ff6b8b', '#ff8fa8'], 90);
         sfx('eat', f.combo);
+        if (f.golden) finaleHit(seat);
       }
     }
   }
@@ -1026,18 +1145,24 @@ function update(dt) {
           seat.order.left--; g.served++; g.servedPop = 0.3;
           if (g.comboT > 0) g.combo++; else g.combo = 1;
           g.comboT = 1.4;
+          const last = g.served >= g.total;
           const b = beltWorld(s1), p = proj(b.x, b.y, BELT_Z), size = 38 * p.s;
-          g.flyers.push({ kind: 'cust', type: it.type, seat: k, t: 0, dur: 0.4, x0: p.x, y0: p.y - size * 0.34, size0: size, combo: Math.min(g.combo - 1, 12) });
+          g.flyers.push({ kind: 'cust', type: it.type, seat: k, t: 0, dur: last ? 0.6 : 0.4, x0: p.x, y0: p.y - size * 0.34, size0: size, combo: Math.min(g.combo - 1, 12), golden: last });
+          // the empty plate hops onto the guest's stack
+          g.flyers.push({ kind: 'plate', type: it.type, seat: k, t: 0, dur: 0.45, x0: p.x, y0: p.y, s0: p.s, n: seat.stack.n + seat.stack.incoming });
+          seat.stack.incoming++; seat.stack.color = PLATE_COLORS[it.type];
           g.rings.push({ wx: b.x, wy: b.y, t: 0 });
-          if (g.combo >= 3) floatText(360, 410, 'Combo x' + g.combo, '#ffe066', 34);
-          if (seat.order.left === 0) { seat.st = 'done'; seat.t = 0; }
+          if (last) { g.finale = { t: 0, seat: k, hitAt: -1, released: false }; sfx('whoosh'); }
+          else if (g.combo >= 3) floatText(360, 410, 'Combo x' + g.combo, '#ffe066', 34);
+          if (seat.order.left === 0) { seat.st = 'done'; seat.t = 0; seat.doneWait = seat.waitT; }
           break;
         }
       }
     }
   }
 
-  // seats: arrive, eat, leave
+  // seats: arrive, wait, eat, pay, leave
+  const hold = g.finale && !g.finale.released;
   g.seats.forEach((seat, k) => {
     seat.eat = Math.max(0, seat.eat - dt);
     seat.pop = Math.max(0, seat.pop - dt);
@@ -1046,21 +1171,17 @@ function update(dt) {
         seat.t += dt;
         if (seat.t >= 0.35 && g.queue.length) {
           seat.order = g.queue.shift(); seat.cust = makePerson(); seat.st = 'in'; seat.t = 0;
+          seat.waitT = 0; seat.thanked = false; seat.tipped = false; seat.tip = 0;
           sfx('whoosh');
         }
       }
     } else if (seat.st === 'in') {
-      seat.t += dt; if (seat.t >= 0.5) { seat.st = 'on'; seat.t = 0; }
+      seat.t += dt; if (seat.t >= 0.5) { seat.st = 'on'; seat.t = 0; seat.waitT = 0; }
+    } else if (seat.st === 'on') {
+      seat.waitT += dt;
     } else if (seat.st === 'done') {
-      if (!g.flyers.some(f => f.kind === 'cust' && f.seat === k)) {
-        if (seat.t === 0) {
-          sfx('order'); buzz(15);
-          floatText(seat.pos.hx, seat.pos.hy - 64, pick(Math.random, ['Yum!', 'Thanks!', 'So good!', 'Yummy!']), '#ffffff');
-          burst(seat.pos.hx, seat.pos.hy - 20, 12, 'heart', ['#ff4d6d', '#ff8fa8', '#ffb3c1'], 170);
-        }
-        seat.t += dt;
-        if (seat.t >= 0.7) { seat.st = 'out'; seat.t = 0; }
-      }
+      const busy = g.flyers.some(f => (f.kind === 'cust' || f.kind === 'plate') && f.seat === k);
+      if (!busy && !hold) payStep(seat, k, dt);
     } else if (seat.st === 'out') {
       seat.t += dt; if (seat.t >= 0.6) { seat.st = 'empty'; seat.t = 0; seat.cust = null; seat.order = null; }
     }
@@ -1079,15 +1200,26 @@ function update(dt) {
 
   if (g.phase === 'play') {
     g.idle += dt;
-    g.peak = Math.max(g.peak, beltUsed());
+    const used = beltUsed();
+    g.peak = Math.max(g.peak, used);
+    if (g.perfect && used > g.cap / 2) {
+      g.perfect = false; g.perfectLost = 0.6;
+      sfx('crack'); toast('Over half full: no golden plate');
+    }
     if (g.served >= g.total) {
-      if (!g.flyers.length) { g.endT += dt; if (g.endT > 0.7) win(); }
+      const settled = !g.flyers.length && g.seats.every(s => s.st !== 'done') && (!g.finale || g.finale.released);
+      if (settled) { g.endT += dt; if (g.endT > 0.5) win(); }
     } else checkStuck(dt);
   } else if (g.phase === 'win') {
     if (g.starsShown < g.stars && g.phaseT >= 0.5 + g.starsShown * 0.3 + 0.26) {
       const i = g.starsShown++;
       sfx('star', i); buzz(12);
-      burst(360 + (i - 1) * 96, 540 - (i === 1 ? 14 : 0), 12, 'spark', ['#ffe066', '#ffffff', '#ffc934'], 260);
+      burst(360 + (i - 1) * 96, WIN_BOX[1] + 205 - (i === 1 ? 14 : 0), 12, 'spark', ['#ffe066', '#ffffff', '#ffc934'], 260);
+    }
+    if (g.perfect && !g.perfectShown && g.phaseT >= 2.3) {
+      g.perfectShown = true;
+      sfx('perfect'); buzz(20);
+      burst(220, WIN_BOX[1] + 410, 24, 'spark', ['#ffe066', '#fff6c2', '#ffc934', '#ffffff'], 300);
     }
   }
 }
@@ -1451,6 +1583,19 @@ function drawBubble(i) {
   gr.addColorStop(0, '#ffffff'); gr.addColorStop(1, '#f1e6d2');
   ctx.fillStyle = gr;
   circle(ctx, 0, 0, 45); ctx.fill(); tail(0); ctx.fill();
+  if (seat.st === 'on') { // tip timer: green = big tip, orange = small tip
+    const fast = tipFastTime(seat);
+    let frac = 0, col = '#4cc04a';
+    if (seat.waitT < fast) frac = 1 - seat.waitT / fast;
+    else if (seat.waitT < fast * 2) { frac = 1 - (seat.waitT - fast) / fast; col = '#f2a930'; }
+    ctx.lineWidth = 6; ctx.strokeStyle = 'rgba(90,55,20,0.22)';
+    ctx.beginPath(); ctx.arc(0, 0, 51, 0, Math.PI * 2); ctx.stroke();
+    if (frac > 0) {
+      const end = -Math.PI / 2 + frac * Math.PI * 2;
+      ctx.strokeStyle = col; ctx.beginPath(); ctx.arc(0, 0, 51, -Math.PI / 2, end); ctx.stroke();
+      drawCoin(Math.cos(end) * 51, Math.sin(end) * 51, 8, 0);
+    }
+  }
   drawBody('dish', seat.order.type, -4, -6, 62);
   if (seat.st === 'done' || seat.st === 'out') {
     const st = seat.st === 'done' ? clamp(seat.t / 0.22, 0, 1) : 1;
@@ -1495,16 +1640,25 @@ function drawChef() {
   drawLayer(layers.kfront);
 }
 
+function drawPlateShape(x, y, rx, ry, th, rim, gold) {
+  ellipse(ctx, x, y + th, rx * 0.97, ry * 0.97); ctx.fillStyle = gold ? '#9a6b06' : shade(rim, -0.35); ctx.fill();
+  ctx.fillRect(x - rx * 0.97, y, rx * 1.94, th);
+  ellipse(ctx, x, y, rx, ry);
+  if (gold) {
+    const g = ctx.createLinearGradient(x - rx, y - ry, x + rx, y + ry);
+    g.addColorStop(0, '#fff4b8'); g.addColorStop(0.45, '#f6c945'); g.addColorStop(1, '#c48a0c');
+    ctx.fillStyle = g;
+  } else ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.lineWidth = Math.max(1, rx * 0.155); ctx.strokeStyle = gold ? '#b8860b' : rim;
+  ellipse(ctx, x, y, rx * 0.92, ry * 0.92); ctx.stroke();
+  ellipse(ctx, x, y + ry * 0.08, rx * 0.6, ry * 0.6); ctx.fillStyle = gold ? 'rgba(255,240,170,0.65)' : '#e9eef3'; ctx.fill();
+}
 function drawPlate(type, wx, wy, land) {
   const p = proj(wx, wy, BELT_Z), s = p.s;
   const rx = PLATE_R * s, ry = rx * CAM.a * s, th = 5 * s;
   drawShadow(p.x, p.y + th + 2, rx * 2.6, ry * 2.8, 0.45);
-  ellipse(ctx, p.x, p.y + th, rx * 0.97, ry * 0.97); ctx.fillStyle = '#2b5a96'; ctx.fill();
-  ctx.fillRect(p.x - rx * 0.97, p.y, rx * 1.94, th);
-  ellipse(ctx, p.x, p.y, rx, ry); ctx.fillStyle = '#ffffff'; ctx.fill();
-  ctx.lineWidth = 3.6 * s; ctx.strokeStyle = '#3c78c4';
-  ellipse(ctx, p.x, p.y, rx - 1.8 * s, ry - 1.8 * s * CAM.a * s); ctx.stroke();
-  ellipse(ctx, p.x, p.y + ry * 0.08, rx * 0.6, ry * 0.6); ctx.fillStyle = '#e9eef3'; ctx.fill();
+  drawPlateShape(p.x, p.y, rx, ry, th, PLATE_COLORS[type]);
   let sx = 1, sy = 1;
   if (land > 0) { const q = 0.45 - land, amp = Math.exp(-7 * q) * Math.cos(22 * q) * 0.3; sx = 1 + amp; sy = 1 - amp; }
   const size = 38 * s;
@@ -1513,6 +1667,16 @@ function drawPlate(type, wx, wy, land) {
   ctx.scale(sx, sy);
   drawBody('item', type, 0, -size * 0.34, size);
   ctx.restore();
+}
+// empty plates stacked on the counter in front of a guest
+function drawStack(k) {
+  const st = G.seats[k].stack;
+  if (st.n <= 0) return;
+  const P = G.seats[k].pos, b = proj(P.swx, P.swy, 0), s = b.s;
+  const rx = PLATE_R * s * 0.92, ry = rx * CAM.a * s, th = 4.5 * s;
+  const squash = st.bounce > 0 ? Math.sin(st.bounce / 0.25 * Math.PI) * 0.1 : 0;
+  drawShadow(b.x, b.y + th + 2, rx * 2.5, ry * 2.8, 0.42);
+  for (let i = 0; i < st.n; i++) drawPlateShape(b.x, b.y - i * PLATE_TH * s * (1 - squash), rx, ry, th, st.color);
 }
 
 function drawBelt() {
@@ -1566,7 +1730,42 @@ function drawCapBar() {
     fg.addColorStop(0, 'rgba(255,255,255,0.45)'); fg.addColorStop(0.5, 'rgba(255,255,255,0)'); fg.addColorStop(1, 'rgba(0,0,0,0.2)');
     rr(ctx, x + 4, y + 4, fw, h - 8, (h - 8) / 2); ctx.fillStyle = fg; ctx.fill();
   }
+  // half-way mark: stay at or under it for a golden plate
+  const hx = x + 4 + (w - 8) * 0.5;
+  ctx.fillStyle = g.perfect ? '#ffd23f' : 'rgba(255,255,255,0.35)';
+  ctx.beginPath(); ctx.moveTo(hx - 7, y - 3); ctx.lineTo(hx + 7, y - 3); ctx.lineTo(hx, y + 6); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(hx - 7, y + h + 3); ctx.lineTo(hx + 7, y + h + 3); ctx.lineTo(hx, y + h - 6); ctx.closePath(); ctx.fill();
   txt('Belt  ' + used + ' / ' + g.cap, x + w / 2, y + h / 2 + 1, 23, '#ffffff', '#3a2414', { lw: 5 });
+  ctx.restore();
+  drawPerfectIcon();
+}
+// golden plate next to the belt bar: gold while the belt stays half empty
+function drawPerfectIcon() {
+  const g = G, x = 134, y = CAP_BAR.y + CAP_BAR.h / 2 - 2;
+  const shake = g.perfectLost > 0 ? Math.sin(g.perfectLost * 60) * 5 * g.perfectLost / 0.6 : 0;
+  ctx.save();
+  ctx.translate(x + shake, y);
+  if (g.perfect) {
+    const pulse = 0.5 + 0.5 * Math.sin(time * 3);
+    const gr = ctx.createRadialGradient(0, 0, 4, 0, 0, 34);
+    gr.addColorStop(0, 'rgba(255,220,90,' + (0.35 + 0.25 * pulse) + ')'); gr.addColorStop(1, 'rgba(255,220,90,0)');
+    ctx.fillStyle = gr; circle(ctx, 0, 0, 34); ctx.fill();
+    drawPlateShape(0, 0, 22, 14, 5, '#b8860b', true);
+    starPath(ctx, 8, -4, 4 + 2 * pulse, 4, 0.3); ctx.fillStyle = '#ffffff'; ctx.fill();
+  } else {
+    // a broken grey plate: two halves pulled apart
+    ctx.globalAlpha = 0.8;
+    const jag = [[2, -22], [-3, -9], [3, -1], [-2, 7], [2, 22]];
+    for (const sd of [-1, 1]) {
+      ctx.save();
+      ctx.beginPath(); ctx.moveTo(sd * 40, -30); ctx.lineTo(2, -30);
+      for (const [jx, jy] of jag) ctx.lineTo(jx, jy);
+      ctx.lineTo(2, 30); ctx.lineTo(sd * 40, 30); ctx.closePath(); ctx.clip();
+      ctx.translate(sd * 4, sd * 1.5); ctx.rotate(sd * 0.12);
+      drawPlateShape(0, 0, 22, 14, 5, '#7d838a', false);
+      ctx.restore();
+    }
+  }
   ctx.restore();
 }
 
@@ -1653,14 +1852,51 @@ function drawFlyers() {
       drawBody('item', f.type, 0, thick * 0.5, size, 1 + launch, sy * (1 - launch), 0, true);
       drawBody('item', f.type, 0, -thick * 0.5, size, 1 + launch, sy * (1 - launch), 0, c < 0);
       ctx.restore();
-    } else {
-      const s = g.seats[f.seat].pos;
-      const mx = s.hx, my = s.hy + 20 * s.sc;
-      const x = lerp(f.x0, mx, e), y = lerp(f.y0, my, e) - 80 * arc;
-      const size = lerp(f.size0, f.size0 * 0.4, e) * (1 + 0.45 * arc);
-      drawShadow(lerp(f.x0, mx, e), lerp(f.y0 + f.size0 * 0.4, my + 40, e), size * 0.8, size * 0.22, 0.3 * (1 - p));
-      drawBody('item', f.type, x, y, size, 1, 1, (s.side || 1) * p * 1.4);
+    } else if (f.kind === 'plate') {
+      const P = g.seats[f.seat].pos, b = proj(P.swx, P.swy, 0);
+      const tx = b.x, ty = b.y - f.n * PLATE_TH * b.s;
+      const x = lerp(f.x0, tx, e), y = lerp(f.y0, ty, e) - 60 * arc;
+      const depth = lerp(f.s0, b.s, e), rx = PLATE_R * depth * lerp(1, 0.92, e) * (1 + 0.25 * arc);
+      drawPlateShape(x, y, rx, rx * CAM.a * depth * (1 - 0.45 * arc), 4.5 * depth, PLATE_COLORS[f.type]); // tilts while it hops
+    } else if (f.kind === 'cust') {
+      const q = custFlyerPos(f), sd = g.seats[f.seat].pos.side;
+      drawShadow(lerp(f.x0, q.mx, q.e), lerp(f.y0 + f.size0 * 0.4, q.my + 40, q.e), q.size * 0.8, q.size * 0.22, 0.3 * (1 - q.p));
+      if (f.golden) { // the last dish glows gold
+        const gr = ctx.createRadialGradient(q.x, q.y, 2, q.x, q.y, q.size * 1.3);
+        gr.addColorStop(0, 'rgba(255,236,140,0.95)'); gr.addColorStop(0.45, 'rgba(255,200,60,0.45)'); gr.addColorStop(1, 'rgba(255,200,60,0)');
+        ctx.fillStyle = gr; circle(ctx, q.x, q.y, q.size * 1.3); ctx.fill();
+      }
+      drawBody('item', f.type, q.x, q.y, q.size, 1, 1, sd * q.p * 1.4);
     }
+  }
+}
+function custFlyerPos(f) {
+  const p = clamp(f.t / f.dur, 0, 1), e = easeInOut(p), arc = Math.sin(p * Math.PI);
+  const s = G.seats[f.seat].pos, mx = s.hx, my = s.hy + 20 * s.sc;
+  const size = lerp(f.size0, f.size0 * 0.4, e) * (1 + 0.45 * arc) * (f.golden ? 1.5 : 1);
+  return { x: lerp(f.x0, mx, e), y: lerp(f.y0, my, e) - (f.golden ? 130 : 80) * arc, size, p, e, mx, my };
+}
+// a gold coin with a square hole; spin turns it in 3D
+function drawCoin(x, y, r, spin) {
+  const sx = Math.max(0.12, Math.abs(Math.cos(spin || 0)));
+  ctx.save();
+  ctx.translate(x, y); ctx.scale(sx, 1);
+  circle(ctx, 0, r * 0.14, r); ctx.fillStyle = '#9c6a06'; ctx.fill();
+  circle(ctx, 0, 0, r);
+  const g = ctx.createLinearGradient(-r, -r, r, r);
+  g.addColorStop(0, '#fff3a6'); g.addColorStop(0.5, '#f7c832'); g.addColorStop(1, '#d39a0c');
+  ctx.fillStyle = g; ctx.fill();
+  circle(ctx, 0, 0, r * 0.72); ctx.lineWidth = r * 0.12; ctx.strokeStyle = 'rgba(160,105,8,0.7)'; ctx.stroke();
+  rr(ctx, -r * 0.22, -r * 0.22, r * 0.44, r * 0.44, r * 0.06); ctx.fillStyle = '#7a4a10'; ctx.fill();
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.86, Math.PI * 1.1, Math.PI * 1.45);
+  ctx.lineWidth = r * 0.14; ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.stroke();
+  ctx.restore();
+}
+function drawCoinFlyers() {
+  for (const f of G.flyers) {
+    if (f.kind !== 'coin' || f.t < 0) continue;
+    const p = clamp(f.t / f.dur, 0, 1), e = easeInOut(p), arc = Math.sin(p * Math.PI);
+    drawCoin(lerp(f.x0, COIN_HUD.x, e), lerp(f.y0, COIN_HUD.y, e) - 90 * arc, 11 + 6 * arc, f.t * 16);
   }
 }
 
@@ -1715,36 +1951,41 @@ function pill(x, y, w, h, top, side) {
 
 function drawHUD() {
   const g = G;
-  pill(14, 22, 128, 48, '#5a3519', '#2e1a0b');
-  txt('Level ' + g.n, 78, 46, 24, '#ffffff', null, { depth: '#2e1a0b' });
+  pill(12, 22, 100, 48, '#5a3519', '#2e1a0b');
+  txt('Level ' + g.n, 62, 46, g.n >= 100 ? 18 : 21, '#ffffff', null, { depth: '#2e1a0b' });
   // served counter (pops when a dish is served)
   const ps = 1 + (g.servedPop > 0 ? Math.sin(g.servedPop / 0.3 * Math.PI) * 0.1 : 0);
-  ctx.save(); ctx.translate(238, 46); ctx.scale(ps, ps); ctx.translate(-238, -46);
-  pill(152, 22, 172, 48, '#fff6e6', '#b98a55');
-  rr(ctx, 152, 22, 172, 48, 24); ctx.lineWidth = 2.5; ctx.strokeStyle = '#a8652f'; ctx.stroke();
-  circle(ctx, 177, 49, 18); ctx.fillStyle = '#2e8a30'; ctx.fill();
-  circle(ctx, 177, 46, 18); ctx.fillStyle = '#4cc04a'; ctx.fill();
-  ctx.beginPath(); ctx.moveTo(169, 46); ctx.lineTo(175, 52); ctx.lineTo(186, 39);
+  ctx.save(); ctx.translate(195, 46); ctx.scale(ps, ps); ctx.translate(-195, -46);
+  pill(120, 22, 150, 48, '#fff6e6', '#b98a55');
+  rr(ctx, 120, 22, 150, 48, 24); ctx.lineWidth = 2.5; ctx.strokeStyle = '#a8652f'; ctx.stroke();
+  circle(ctx, 143, 49, 17); ctx.fillStyle = '#2e8a30'; ctx.fill();
+  circle(ctx, 143, 46, 17); ctx.fillStyle = '#4cc04a'; ctx.fill();
+  ctx.beginPath(); ctx.moveTo(135, 46); ctx.lineTo(141, 52); ctx.lineTo(151, 39);
   ctx.lineWidth = 4.5; ctx.strokeStyle = '#ffffff'; ctx.stroke();
-  txt(g.served + ' / ' + g.total, 252, 46, 26, '#5a3519', null);
+  txt(g.served + '/' + g.total, 210, 46, 24, '#5a3519', null);
   ctx.restore();
+  // coins (pop when a coin arrives)
+  pill(278, 22, 112, 48, '#5a3519', '#2e1a0b');
+  const cs = 1 + (g.coinPop > 0 ? Math.sin(g.coinPop / 0.25 * Math.PI) * 0.22 : 0);
+  ctx.save(); ctx.translate(COIN_HUD.x, COIN_HUD.y); ctx.scale(cs, cs); drawCoin(0, 0, 15, 0); ctx.restore();
+  txt(String(coins), 352, 46, coins >= 100000 ? 18 : 22, '#ffe7a0', null, { depth: '#2e1a0b' });
   // next orders
   if (g.phase !== 'ready') {
-    const x = 334, y = 22, w = 206, h = 48;
+    const x = 398, y = 22, w = 186, h = 48;
     pill(x, y, w, h, '#7a4a26', '#3e2412');
-    txt('NEXT', x + 34, y + 25, 17, '#ffe2b0', null, { font: BODY_FONT, weight: '800' });
+    txt('NEXT', x + 32, y + 25, 16, '#ffe2b0', null, { font: BODY_FONT, weight: '800' });
     const q = g.queue.slice(0, 3);
     q.forEach((o, i) => {
-      const cx = x + 90 + i * 42, cy = y + 24;
-      circle(ctx, cx, cy + 2, 19); ctx.fillStyle = '#c9b291'; ctx.fill();
-      circle(ctx, cx, cy, 19); ctx.fillStyle = '#fff6e6'; ctx.fill();
-      drawBody('dish', o.type, cx, cy - 1, 30);
+      const cx = x + 82 + i * 40, cy = y + 24;
+      circle(ctx, cx, cy + 2, 18); ctx.fillStyle = '#c9b291'; ctx.fill();
+      circle(ctx, cx, cy, 18); ctx.fillStyle = '#fff6e6'; ctx.fill();
+      drawBody('dish', o.type, cx, cy - 1, 28);
     });
-    if (!q.length) txt('-', x + 130, y + 25, 24, '#ffe2b0', null);
+    if (!q.length) txt('-', x + 122, y + 25, 24, '#ffe2b0', null);
   }
   if (g.phase === 'play') {
-    hudButton(618, 46, 'restart', () => newGame(g.n, true));
-    hudButton(678, 46, 'sound', toggleSound);
+    hudButton(624, 46, 'restart', () => newGame(g.n, true));
+    hudButton(682, 46, 'sound', toggleSound);
   }
 }
 
@@ -1798,7 +2039,7 @@ function drawOverlay() {
   ctx.fillRect(VL, VT, VR - VL, VB - VT);
   // the panel swings in, like a card turning toward you
   const t = clamp(g.phaseT / 0.5, 0, 1), e = easeOutBack(t);
-  const box = g.phase === 'ready' ? [70, 190, 580, 760] : g.phase === 'win' ? [90, 320, 540, 520] : [90, 360, 540, 400];
+  const box = g.phase === 'ready' ? [70, 170, 580, 800] : g.phase === 'win' ? WIN_BOX : [90, 360, 540, 400];
   const [x, y, w, h] = box, cy = y + h / 2;
   ctx.save();
   ctx.globalAlpha = Math.min(1, t * 2.5);
@@ -1817,26 +2058,28 @@ function drawOverlay() {
     });
     const rules = [
       'Tap a column. Its top sushi jumps onto the belt.',
-      'Guests take the sushi they ordered when it passes them.',
-      'Do not fill the belt with sushi nobody wants. If the belt gets stuck, you lose.',
-      'The NEXT sign shows what the next guests will order.',
+      'Guests take the sushi they ordered.',
+      'Do not fill the belt with sushi nobody wants. If it gets stuck, you lose.',
+      'NEXT shows what the next guests will order.',
+      'Every empty plate pays coins. Serve fast for tips!',
+      'Keep the belt half empty or less to win a golden plate.',
     ];
-    let ry = y + 290;
+    let ry = y + 286;
     rules.forEach((r, i) => {
-      circle(ctx, x + 66, ry + 4, 17); ctx.fillStyle = '#b5561c'; ctx.fill();
-      circle(ctx, x + 66, ry + 2, 17); ctx.fillStyle = '#e07a2f'; ctx.fill();
-      txt(String(i + 1), x + 66, ry + 3, 22, '#ffffff', null);
-      ctx.font = '800 22px ' + BODY_FONT;
+      circle(ctx, x + 66, ry + 4, 16); ctx.fillStyle = '#b5561c'; ctx.fill();
+      circle(ctx, x + 66, ry + 2, 16); ctx.fillStyle = '#e07a2f'; ctx.fill();
+      txt(String(i + 1), x + 66, ry + 3, 21, '#ffffff', null);
+      ctx.font = '800 21px ' + BODY_FONT;
       const lines = wrapLines(r, w - 150);
-      lines.forEach((ln, j) => txt(ln, x + 98, ry + j * 29, 22, '#5a3519', null, { font: BODY_FONT, weight: '800', align: 'left' }));
-      ry += Math.max(1, lines.length) * 29 + 20;
+      lines.forEach((ln, j) => txt(ln, x + 98, ry + j * 28, 21, '#5a3519', null, { font: BODY_FONT, weight: '800', align: 'left' }));
+      ry += Math.max(1, lines.length) * 28 + 15;
     });
     bigButton(210, y + h - 118, 300, 80, 'Start', '#43b649', startPlay);
   } else if (g.phase === 'win') {
-    txt('Great job!', 360, y + 72, 60, '#ffb02e', '#6b3415', { lw: 12, depth: '#6b3415' });
-    txt('Level ' + g.n + ' complete', 360, y + 134, 32, '#6b3415', null);
+    txt('Great job!', 360, y + 68, 60, '#ffb02e', '#6b3415', { lw: 12, depth: '#6b3415' });
+    txt('Level ' + g.n + ' complete', 360, y + 126, 32, '#6b3415', null);
     for (let i = 0; i < 3; i++) {
-      const sx = 360 + (i - 1) * 96, sy = y + 220 - (i === 1 ? 14 : 0);
+      const sx = 360 + (i - 1) * 96, sy = y + 205 - (i === 1 ? 14 : 0);
       starPath(ctx, sx, sy + 5, 40); ctx.fillStyle = '#c9b597'; ctx.fill();
       starPath(ctx, sx, sy, 40); ctx.fillStyle = '#e3d3b8'; ctx.fill();
       const st = clamp((g.phaseT - 0.5 - i * 0.3) / 0.26, 0, 1);
@@ -1854,7 +2097,38 @@ function drawOverlay() {
         ctx.restore();
       }
     }
-    txt('All ' + g.total + ' dishes served', 360, y + 296, 22, '#8a5a32', null, { font: BODY_FONT, weight: '800' });
+    // coins earned, counting up
+    const cnt = Math.round(g.coinsLevel * easeOutCubic(clamp((g.phaseT - 1.4) / 0.7, 0, 1)));
+    ctx.font = '36px ' + FONT;
+    const label = '+' + cnt + ' coins', lw = ctx.measureText(label).width;
+    drawCoin(360 - lw / 2 - 12, y + 288, 18, 0);
+    txt(label, 360 + 12, y + 290, 36, '#c98a12', '#6b3415', { lw: 7, depth: '#6b3415' });
+    txt('Plates +' + g.platesLevel + '    Tips +' + g.tipsLevel + (g.perfect ? '    Golden +' + PERFECT_BONUS : ''), 360, y + 330, 19, '#8a5a32', null, { font: BODY_FONT, weight: '800' });
+    // golden plate
+    rr(ctx, x + 40, y + 362, w - 80, 100, 20); ctx.fillStyle = g.perfect ? '#fbe7b0' : '#efe2cc'; ctx.fill();
+    if (g.perfect) {
+      const st = clamp((g.phaseT - 2.0) / 0.3, 0, 1);
+      if (st > 0) { // spins in from the camera
+        ctx.save();
+        ctx.globalAlpha *= st;
+        ctx.translate(x + 140, y + 410);
+        const k = lerp(2.4, 1, easeOutCubic(st));
+        ctx.scale(k * Math.max(0.1, Math.abs(Math.cos((1 - st) * Math.PI * 3))), k);
+        const gr = ctx.createRadialGradient(0, 0, 6, 0, 0, 60);
+        gr.addColorStop(0, 'rgba(255,220,90,0.6)'); gr.addColorStop(1, 'rgba(255,220,90,0)');
+        ctx.fillStyle = gr; circle(ctx, 0, 0, 60); ctx.fill();
+        drawPlateShape(0, -4, 40, 26, 8, '#b8860b', true);
+        ctx.restore();
+      }
+      txt('Golden plate!', x + 196, y + 398, 32, '#e0a00c', '#6b3415', { lw: 7, align: 'left', depth: '#6b3415' });
+      txt('Belt stayed half empty.  Total: ' + golden, x + 196, y + 434, 18, '#8a5a32', null, { font: BODY_FONT, weight: '800', align: 'left' });
+    } else {
+      ctx.save(); ctx.globalAlpha *= 0.55;
+      drawPlateShape(x + 140, y + 406, 40, 26, 8, '#8a8f96', false);
+      ctx.restore();
+      txt('No golden plate', x + 196, y + 398, 28, '#8a5a32', null, { align: 'left' });
+      txt('Keep the belt half empty next time.', x + 196, y + 432, 18, '#8a5a32', null, { font: BODY_FONT, weight: '800', align: 'left' });
+    }
     bigButton(190, y + h - 170, 340, 80, 'Next level', '#43b649', () => newGame(g.n + 1, false));
     const ax = 270, ay = y + h - 50;
     rr(ctx, ax, ay - 24, 180, 48, 24); ctx.lineWidth = 2.5; ctx.strokeStyle = 'rgba(138,90,50,0.5)'; ctx.stroke();
@@ -1871,16 +2145,33 @@ function drawOverlay() {
   ctx.restore();
 }
 
+// golden finish: the camera zooms in on the guest who eats the last dish
+function finaleZoom() {
+  const F = G.finale;
+  if (!F) return 1;
+  const inK = easeInOut(clamp(F.t / 0.45, 0, 1));
+  const outK = F.hitAt < 0 ? 0 : easeInOut(clamp((F.t - F.hitAt - 0.6) / 0.6, 0, 1));
+  return 1 + 0.32 * inK * (1 - outK);
+}
+
 function render() {
   const g = G;
   buttons = [];
   setLogical(); // the static layers cover the whole screen, so no clear is needed
+  ctx.save();
   if (g.shake > 0) { const m = 7 * g.shake / 0.25; ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m); }
+  const zk = finaleZoom();
+  if (zk > 1.001) {
+    const P = g.seats[g.finale.seat].pos;
+    ctx.translate(P.hx, P.hy + 10); ctx.scale(zk, zk); ctx.translate(-P.hx, -(P.hy + 10));
+  }
   drawLayer(layers.back);
   drawSeatPerson(0); drawSeatPerson(1);
   drawLayer(layers.counter);
+  drawStack(0); drawStack(1);
   drawChef();
   drawBelt();
+  drawStack(2); drawStack(3);
   drawSeatPerson(3); drawSeatPerson(2);
   drawLayer(layers.grid);
   for (let i = 0; i < 4; i++) drawBubble(i);
@@ -1889,6 +2180,12 @@ function render() {
   drawHint();
   drawFlyers();
   drawParticles();
+  ctx.restore();
+  drawCoinFlyers();
+  if (g.flash > 0) {
+    ctx.fillStyle = 'rgba(255,238,180,' + (0.7 * g.flash / 0.6) + ')';
+    ctx.fillRect(VL, VT, VR - VL, VB - VT);
+  }
   drawHUD();
   drawToast();
   drawOverlay();
@@ -1977,7 +2274,7 @@ const hot = window.claude && window.claude.hot;
 if (hot && hot.ready) hot.ready(start); else start((hot && hot.data) || {});
 
 // Small test hook (used by automated checks)
-window.__sushiBelt = { body, get game() { return G; }, tapColumn, newGame, generateLevel, hintColumn, startPlay, step: update, beltUsed };
+window.__sushiBelt = { body, get game() { return G; }, tapColumn, newGame, generateLevel, hintColumn, startPlay, step: update, draw: render, beltUsed };
 })();
 </script>
 </body>
