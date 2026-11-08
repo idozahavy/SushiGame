@@ -65,6 +65,7 @@ Levels never run out. Each level is made from a fixed seed, so level 10 is the s
 
 Tested: the solver check passes for levels 1–300, and a bot playing the real game this patient
 way won levels 1–100 with the golden plate (with different start times and random pauses).
+Run the check yourself: `node tests/golden-plate-check.js 1 40 2` (needs Playwright with Chromium).
 
 Your current level and the sound setting are saved in the browser.
 
