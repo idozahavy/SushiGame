@@ -851,7 +851,9 @@ function newGame(n, autoStart) {
     spacing: LEN / L.cap,
     queue: L.orders.map(o => ({ type: o.type, count: o.count, left: o.count, unres: o.count })),
     // line = this seat's guest now plus guests already booked for it; each has an order
-    seats: SEATS.map((pos, i) => ({ pos, st: 'empty', t: -0.25 * i, cust: null, order: null, line: [], eat: 0, pop: 0, waitT: 0, stack: { n: 0, incoming: 0, bounce: 0, color: PLATE_COLORS[5] } })),
+    seats: SEATS.map((pos, i) => ({ pos, st: 'empty', t: -0.25 * i, cust: null, order: null, entry: null, eat: 0, pop: 0, waitT: 0, stack: { n: 0, incoming: 0, bounce: 0, color: PLATE_COLORS[5] } })),
+    // 4 booking lines (the solver's 4 order slots). A booked guest can sit at ANY free seat.
+    lines: [[], [], [], []], booked: 0,
     planIdx: 0, planOk: true,
     served: 0, peak: 0, stars: 0, starsShown: 0,
     flyers: [], particles: [], rings: [],
@@ -862,21 +864,36 @@ function newGame(n, autoStart) {
     perfect: true, perfectLost: 0, perfectShown: false,
     finale: null, flash: 0,
   };
-  for (const seat of G.seats) bookNext(seat);
+  for (const line of G.lines) bookNext(line);
   if (layers) layers.grid = makeGridLayer();
 }
 function setPhase(p) { G.phase = p; G.phaseT = 0; }
 
-/* Each sushi gets its owner the moment it is sent, with the same rule as the
-   solver (consume): the guest who needs the fewest of that kind. When all
-   sushi of an order have owners, the next order from the queue is booked for
-   that seat right away. So the game always matches the solver's model. */
-function bookNext(seat) {
-  if (G.queue.length) seat.line.push({ order: G.queue.shift(), cust: makePerson() });
+/* Each sushi gets its owner (a guest) the moment it is sent, with the same rule
+   as the solver (consume): the guest who needs the fewest of that kind. When
+   all sushi of an order have owners, the next order from the queue is booked
+   in that line right away. So the game always matches the solver's model.
+   Booked guests wait in one shared line and sit at any seat that is free;
+   their sushi find them wherever they sit. */
+function bookNext(line) {
+  if (G.queue.length) line.push({ order: G.queue.shift(), cust: makePerson(), id: G.booked++, seat: -1, seated: false });
 }
-function openEntry(seat) {
-  for (const e of seat.line) if (e.order.unres > 0) return e;
+function openEntry(line) {
+  for (const e of line) if (e.order.unres > 0) return e;
   return null;
+}
+// the guest who has waited longest and has no seat yet
+function nextWaiting() {
+  let best = null;
+  for (const line of G.lines) for (const e of line) if (!e.seated && (!best || e.id < best.id)) best = e;
+  return best;
+}
+// orders shown on the NEXT sign: waiting guests first, then the ones not booked yet
+function upcomingOrders(n) {
+  const waiting = [];
+  for (const line of G.lines) for (const e of line) if (!e.seated) waiting.push(e);
+  waiting.sort((a, b) => a.id - b.id);
+  return waiting.map(e => e.order).concat(G.queue).slice(0, n);
 }
 function reserve() {
   const g = G;
@@ -889,13 +906,13 @@ function reserve() {
         if (!it) break;
         let bi = -1, be = null;
         for (let i = 0; i < 4; i++) {
-          const e = openEntry(g.seats[i]);
+          const e = openEntry(g.lines[i]);
           if (e && e.order.type === t && (!be || e.order.unres < be.order.unres)) { bi = i; be = e; }
         }
         if (bi < 0) break;
         it.owner = bi; it.entry = be;
         be.order.unres--;
-        if (be.order.unres === 0) { bookNext(g.seats[bi]); changed = true; }
+        if (be.order.unres === 0) { bookNext(g.lines[bi]); changed = true; }
       }
     }
   }
@@ -907,7 +924,7 @@ function realModel() {
   const belt = new Array(TYPE_COUNT).fill(0);
   let beltN = 0;
   for (const it of g.slots) if (it && it.owner < 0) { belt[it.type]++; beltN++; }
-  const act = g.seats.map(st => { const e = openEntry(st); return e ? { type: e.order.type, left: e.order.unres } : null; });
+  const act = g.lines.map(line => { const e = openEntry(line); return e ? { type: e.order.type, left: e.order.unres } : null; });
   const queue = g.queue.map(o => ({ type: o.type, count: o.count }));
   const remaining = queue.reduce((a, o) => a + o.count, 0) + act.reduce((a, x) => a + (x ? x.left : 0), 0);
   return { cols, ptr: cols.map(() => 0), belt, beltN, act, queue, qi: 0, remaining };
@@ -1151,8 +1168,10 @@ function update(realDt) {
       if (!it || !it.landed || it.owner < 0) continue;
       const s0 = i * g.spacing + prevOff, s1 = i * g.spacing + beltOff;
       {
-        const k = it.owner, seat = g.seats[k];
-        if (seat.st !== 'on' || seat.order !== it.entry.order || seat.order.left <= 0) continue;
+        const k = it.entry.seat;
+        if (k < 0) continue; // its guest has not sat down yet
+        const seat = g.seats[k];
+        if (seat.st !== 'on' || seat.entry !== it.entry || seat.order.left <= 0) continue;
         const gp = seat.pos.grab;
         const m = Math.floor((s1 - gp) / LEN);
         if (gp + m * LEN > s0) {
@@ -1183,8 +1202,10 @@ function update(realDt) {
     if (seat.st === 'empty') {
       if (g.phase === 'play') {
         seat.t += dt;
-        if (seat.t >= 0.35 && seat.line.length) {
-          seat.order = seat.line[0].order; seat.cust = seat.line[0].cust; seat.st = 'in'; seat.t = 0;
+        const e = seat.t >= 0.35 ? nextWaiting() : null;
+        if (e) {
+          e.seated = true; e.seat = k;
+          seat.entry = e; seat.order = e.order; seat.cust = e.cust; seat.st = 'in'; seat.t = 0;
           seat.waitT = 0; seat.thanked = false; seat.tipped = false; seat.tip = 0;
           sfx('whoosh');
         }
@@ -1197,7 +1218,12 @@ function update(realDt) {
       const busy = g.flyers.some(f => (f.kind === 'cust' || f.kind === 'plate') && f.seat === k);
       if (!busy && !hold) payStep(seat, k, dt);
     } else if (seat.st === 'out') {
-      seat.t += dt; if (seat.t >= 0.6) { seat.st = 'empty'; seat.t = 0; seat.cust = null; seat.order = null; seat.line.shift(); }
+      if (seat.t + dt >= 0.6) { // leaves: free the seat and drop the guest from its booking line
+        const e = seat.entry;
+        for (const line of g.lines) { const i = line.indexOf(e); if (i >= 0) line.splice(i, 1); }
+        e.seat = -1;
+        seat.st = 'empty'; seat.t = 0; seat.cust = null; seat.order = null; seat.entry = null;
+      } else seat.t += dt;
     }
   });
 
@@ -1995,7 +2021,7 @@ function drawHUD() {
     const x = 398, y = 22, w = 186, h = 48;
     pill(x, y, w, h, '#7a4a26', '#3e2412');
     txt('NEXT', x + 32, y + 25, 16, '#ffe2b0', null, { font: BODY_FONT, weight: '800' });
-    const q = g.queue.slice(0, 3);
+    const q = upcomingOrders(3);
     q.forEach((o, i) => {
       const cx = x + 82 + i * 40, cy = y + 24;
       circle(ctx, cx, cy + 2, 18); ctx.fillStyle = '#c9b291'; ctx.fill();

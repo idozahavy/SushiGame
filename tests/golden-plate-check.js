@@ -23,18 +23,20 @@ const { chromium } = require('playwright');
         const g0 = S.game, plan = g0.plan.slice(), half = Math.floor(g0.cap / 2);
         // the solver's model, stepped along with the plan
         const ms = S.startState(g0.cols.map(c => c.items.map(i => i.t)), g0.queue.map(o => ({ type: o.type, count: o.count })));
-        // the seats already booked their first guests, so the model's first 4 orders are the seats' orders
-        ms.act = g0.seats.map(st => { const e = st.line[0]; return e ? { type: e.order.type, left: e.order.count } : null; });
+        // the 4 booking lines already hold the first 4 guests, so they are the model's first 4 orders
+        ms.act = g0.lines.map(l => { const e = l[0]; return e ? { type: e.order.type, left: e.order.count } : null; });
         ms.queue = g0.queue.map(o => ({ type: o.type, count: o.count })); ms.qi = 0;
         ms.remaining = ms.act.reduce((x, e) => x + (e ? e.left : 0), 0) + ms.queue.reduce((x, o) => x + o.count, 0);
         S.consume(ms);
         const view = m => sig({ cols: m.cols.map((c, i) => ({ length: c.length - m.ptr[i] })), belt: m.belt, beltN: m.beltN, act: m.act, remaining: m.remaining });
         let mismatch = 0, firstMismatch = null;
         const pre = rnd() * 6; for (let t = 0; t < pre; t += 0.03) S.step(0.03); // different start time each run
-        let simT = 0, wait = 0, idx = 0;
+        let simT = 0, wait = 0, idx = 0, idleSeat = 0;
         while (simT < 3000 && S.game.phase === 'play') {
           S.step(0.03); simT += 0.03;
           const g = S.game;
+          const waiting = g.lines.some(l => l.some(e => !e.seated));
+          if (waiting && g.seats.some(st => st.st === 'empty' && st.t > 0.5)) idleSeat += 0.03;
           if (!calm(g)) continue;
           if (wait > 0) { wait -= 0.03; continue; }
           if (idx >= plan.length) continue;
@@ -47,14 +49,15 @@ const { chromium } = require('playwright');
         }
         for (let t = 0; t < 30 && S.game.phase === 'play'; t += 0.03) S.step(0.03);
         const g = S.game;
-        out.push({ n, run, phase: g.phase, perfect: g.perfect, peak: g.peak, half, cap: g.cap, served: g.served, total: g.total, moves: idx, planLen: plan.length, followed: g.planOk, mismatch, firstMismatch, simT: Math.round(simT) });
+        out.push({ n, run, phase: g.phase, perfect: g.perfect, peak: g.peak, half, cap: g.cap, served: g.served, total: g.total, moves: idx, planLen: plan.length, followed: g.planOk, mismatch, firstMismatch, idleSeat: +idleSeat.toFixed(2), simT: Math.round(simT) });
       }
     }
     return out;
   }, { FROM, TO, RUNS });
-  const fails = results.filter(r => !(r.phase === 'win' && r.perfect && r.peak <= r.half && r.mismatch === 0));
+  const fails = results.filter(r => !(r.phase === 'win' && r.perfect && r.peak <= r.half && r.mismatch === 0 && r.idleSeat === 0));
   for (const r of fails) console.log('FAIL', JSON.stringify(r));
   console.log(`levels ${FROM}-${TO}, ${RUNS} runs each: ${results.length - fails.length}/${results.length} won with the golden plate`);
+  console.log('seconds a seat stayed empty while a guest was waiting (all runs):', results.reduce((a, r) => a + r.idleSeat, 0));
   console.log('peak/half:', results.filter((r, i) => i % RUNS === 0).map(r => `L${r.n}:${r.peak}/${r.half}`).join(' '));
   console.log(errors.join('\n') || 'no errors');
   await browser.close();
