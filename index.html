@@ -526,6 +526,9 @@ const PLATE_TH = 6;       // height of one plate in a stack
 const PLATE_COLORS = ['#f2b705', '#d62828', '#e75a9b', '#f77f00', '#2a9d8f', '#3c78c4', '#6a4c93', '#4caf50', '#8d5524'];
 const PLATE_COIN = 5;     // coins for each eaten plate
 const PERFECT_BONUS = 25; // coins for a golden plate
+const UNDO_COST = 15;     // coins to take one sushi back from the belt
+const RESCUE_COST = 60, RESCUE_COUNT = 6; // when the belt is stuck: pay to take several back
+const BELT_BOOST = 2.2;   // the belt hurries while flagged sushi travel and you are not tapping
 const WALL_WY = -250;
 
 // position + direction on the belt centre line at distance s
@@ -772,6 +775,13 @@ function generateLevel(n) {
     if (!plan || !planWorks(s0, plan, half)) continue; // double check
     return { n, cols, orders, total, cap, need, plan };
   }
+  // safety net (never needed in tests): a level with almost no mixing is always easy enough
+  const P0 = Object.assign({}, P, { noise: 0.02 });
+  for (let attempt = 400; attempt < 1400; attempt++) {
+    const { cols, orders, total } = buildLevel(n, P0, attempt, 0);
+    const s0 = startState(cols, orders), plan = solve(s0, MAX_CAP / 2);
+    if (plan) return { n, cols, orders, total, cap: MAX_CAP, need: MAX_CAP / 2, plan };
+  }
   throw new Error('No level found for level ' + n);
 }
 
@@ -832,7 +842,14 @@ function buzz(ms) { try { if (!muted && navigator.vibrate) navigator.vibrate(ms)
    ===================================================================== */
 let level = Math.max(1, parseInt(load('level', '1'), 10) || 1);
 let coins = Math.max(0, parseInt(load('coins', '0'), 10) || 0);
-let golden = Math.max(0, parseInt(load('golden', '0'), 10) || 0);
+let coinsShown = coins;   // the number on screen; it counts up as coins arrive
+let maxLevel = Math.max(level, parseInt(load('max', '1'), 10) || 1); // highest level you may play
+let records = {};         // best result per level: [stars, golden plate 0/1]
+try { records = JSON.parse(load('records', '{}')) || {}; } catch (e) { records = {}; }
+let showHelp = false;
+function goldenCount() { let n = 0; for (const k in records) if (records[k][1]) n++; return n; }
+function starCount() { let n = 0; for (const k in records) n += records[k][0] || 0; return n; }
+function spend(v) { coins -= v; coinsShown = coins; save('coins', coins); G.coinPop = 0.25; }
 let G = null;
 let beltOff = 0;
 let toastMsg = '', toastT = 0;
@@ -842,7 +859,8 @@ let layers = null;
 
 function newGame(n, autoStart) {
   const L = generateLevel(n);
-  level = n;
+  level = n; save('level', n);
+  coinsShown = coins;
   G = {
     n, cap: L.cap, total: L.total,
     plan: L.plan, // a known way to win with the golden plate (used by tests)
@@ -863,6 +881,7 @@ function newGame(n, autoStart) {
     coinsLevel: 0, platesLevel: 0, tipsLevel: 0, coinPop: 0,
     perfect: true, perfectLost: 0, perfectShown: false,
     finale: null, flash: 0,
+    boost: 1, seq: 0, restartArm: 0, page: 0,
   };
   for (const line of G.lines) bookNext(line);
   if (layers) layers.grid = makeGridLayer();
@@ -948,7 +967,7 @@ function tapColumn(ci) {
     return;
   }
   // pick the empty spot that will be at the drop point when the sushi lands
-  const want = BELT_SPEED * 0.45;
+  const want = BELT_SPEED * g.boost * 0.45;
   let best = -1, bestCost = Infinity;
   for (let i = 0; i < g.slots.length; i++) {
     if (g.slots[i]) continue;
@@ -957,7 +976,7 @@ function tapColumn(ci) {
     if (cost < bestCost) { bestCost = cost; best = i; }
   }
   const it = col.items.shift();
-  g.slots[best] = { type: it.t, landed: false, land: 0, owner: -1, entry: null };
+  g.slots[best] = { type: it.t, landed: false, land: 0, owner: -1, entry: null, col: ci, seq: g.seq++ };
   reserve();
   if (g.planOk && g.plan[g.planIdx] === ci) g.planIdx++; else g.planOk = false;
   g.flyers.push({ kind: 'belt', type: it.t, slot: best, t: 0, dur: 0.55, x0: colX(ci), y0: rowY(0) + it.oy - hoverZ(ci) });
@@ -987,17 +1006,48 @@ function win() {
   setPhase('win');
   const r = g.peak / g.cap;
   g.stars = r <= 0.6 ? 3 : r <= 0.85 ? 2 : 1;
-  if (g.perfect) {
-    g.coinsLevel += PERFECT_BONUS;
-    coins += PERFECT_BONUS; save('coins', coins);
-    golden++; save('golden', golden);
-  }
-  const best = parseInt(load('level', '1'), 10) || 1;
-  if (g.n + 1 > best) save('level', g.n + 1);
+  if (g.perfect) { g.coinsLevel += PERFECT_BONUS; coins += PERFECT_BONUS; save('coins', coins); }
+  const rec = records[g.n] || [0, 0];
+  records[g.n] = [Math.max(rec[0], g.stars), rec[1] || g.perfect ? 1 : 0];
+  save('records', JSON.stringify(records));
+  if (g.n + 1 > maxLevel) { maxLevel = g.n + 1; save('max', maxLevel); }
   sfx('win'); buzz(30);
   burst(360, 360, 80, 'conf', ['#ff5a5f', '#ffb02e', '#43b649', '#3fa7d6', '#8f6ad8', '#ffffff'], 560);
 }
 function lose() { setPhase('lose'); sfx('lose'); buzz(60); }
+
+// sushi on the belt that nobody wants (no flag), newest first
+function freeSushi() {
+  const list = [];
+  G.slots.forEach((it, i) => { if (it && it.landed && it.owner < 0) list.push({ it, i }); });
+  return list.sort((a, b) => b.it.seq - a.it.seq);
+}
+// put the newest unflagged sushi back on top of the columns they came from
+function takeBack(count) {
+  const g = G, list = freeSushi().slice(0, count);
+  list.forEach(({ it, i }, k) => {
+    const b = beltWorld(i * g.spacing + beltOff), p = proj(b.x, b.y, BELT_Z);
+    g.slots[i] = null;
+    const col = g.cols[it.col];
+    col.items.forEach(o => { o.oy -= GRID.cellH; }); // the others slide down one place
+    const item = { t: it.type, oy: 0, vy: 0, delay: 0, hide: true };
+    col.items.unshift(item);
+    g.flyers.push({ kind: 'back', type: it.type, item, col: it.col, t: -k * 0.08, dur: 0.5, x0: p.x, y0: p.y - 38 * p.s * 0.34, size0: 38 * p.s });
+    g.rings.push({ wx: b.x, wy: b.y, t: 0 });
+  });
+  if (list.length) { g.planOk = false; g.idle = 0; sfx('whoosh'); }
+  return list.length;
+}
+function undoTap() {
+  if (!freeSushi().length) { toast('No sushi without a flag on the belt'); sfx('error'); return; }
+  if (coins < UNDO_COST) { toast('You need ' + UNDO_COST + ' coins'); sfx('error'); return; }
+  spend(UNDO_COST); takeBack(1);
+}
+function rescue() {
+  spend(RESCUE_COST);
+  setPhase('play'); G.stuckT = 0;
+  takeBack(RESCUE_COUNT);
+}
 
 // where the next plate goes on a guest's stack
 function stackTop(k, n) {
@@ -1036,6 +1086,7 @@ function payStep(seat, k, dt) {
     const top = stackTop(k, seat.stack.n - 1);
     seat.stack.n--;
     g.coinsLevel += PLATE_COIN; g.platesLevel += PLATE_COIN;
+    coins += PLATE_COIN; save('coins', coins);
     g.flyers.push({ kind: 'coin', t: 0, dur: 0.55, x0: top.x, y0: top.y, value: PLATE_COIN, pitch: seat.payIdx++ });
     burst(top.x, top.y, 3, 'spark', ['#ffe066', '#ffffff'], 90);
     seat.payT = 0.11;
@@ -1043,6 +1094,7 @@ function payStep(seat, k, dt) {
     seat.tipped = true;
     if (seat.tip > 0) {
       g.coinsLevel += seat.tip; g.tipsLevel += seat.tip;
+      coins += seat.tip; save('coins', coins);
       const fastTip = seat.tip >= 3 * seat.order.count;
       floatText(P.hx, P.hy - 100, (fastTip ? 'Fast! Tip +' : 'Tip +') + seat.tip, '#ffe066', 30);
       const n = Math.min(6, seat.tip), each = Math.floor(seat.tip / n);
@@ -1096,8 +1148,16 @@ function update(realDt) {
   g.coinPop = Math.max(0, g.coinPop - realDt);
   g.perfectLost = Math.max(0, g.perfectLost - realDt);
   toastT = Math.max(0, toastT - realDt);
+  g.restartArm = Math.max(0, g.restartArm - realDt);
+  if (coinsShown !== coins && !g.flyers.some(f => f.kind === 'coin')) {
+    coinsShown += (coins - coinsShown) * Math.min(1, realDt * 8);
+    if (Math.abs(coins - coinsShown) < 0.6) coinsShown = coins;
+  }
+  // the belt hurries when flagged sushi are travelling and the player is waiting
+  const hurry = g.phase === 'play' && !g.finale && g.idle > 0.7 && g.slots.some(it => it && it.landed && it.owner >= 0);
+  g.boost += ((hurry ? BELT_BOOST : 1) - g.boost) * Math.min(1, dt * 4);
   const prevOff = beltOff;
-  beltOff += BELT_SPEED * dt;
+  beltOff += BELT_SPEED * g.boost * dt;
 
   if (pressed) {
     pressed.t -= realDt;
@@ -1147,8 +1207,11 @@ function update(realDt) {
         const st = g.seats[f.seat].stack;
         st.n++; st.incoming = Math.max(0, st.incoming - 1); st.bounce = 0.25;
         sfx('clink');
+      } else if (f.kind === 'back') {
+        f.item.hide = false; f.item.oy = -16; f.item.vy = 0; // drops into place
+        sfx('land');
       } else if (f.kind === 'coin') {
-        coins += f.value; save('coins', coins);
+        coinsShown = Math.min(coins, coinsShown + f.value);
         g.coinPop = 0.25;
         sfx('coin', f.pitch);
       } else {
@@ -1785,6 +1848,28 @@ function drawCapBar() {
   txt('Belt  ' + used + ' / ' + g.cap, x + w / 2, y + h / 2 + 1, 23, '#ffffff', '#3a2414', { lw: 5 });
   ctx.restore();
   drawPerfectIcon();
+  drawUndoButton();
+}
+// "take back" button: pay coins to put the newest unflagged sushi back on its column
+function drawUndoButton() {
+  const g = G;
+  if (g.phase !== 'play') return;
+  const x = 566, y = 762, w = 112, h = 40;
+  const ok = coins >= UNDO_COST && g.slots.some(it => it && it.landed && it.owner < 0);
+  const d = pressed && pressed.key === 'undo' ? 3 : 0;
+  ctx.save();
+  if (!ok) ctx.globalAlpha = 0.5;
+  rr(ctx, x, y + 5, w, h, h / 2); ctx.fillStyle = '#2e1a0b'; ctx.fill();
+  rr(ctx, x, y + d, w, h, h / 2); ctx.fillStyle = ok ? '#f08a24' : '#8a6a4a'; ctx.fill();
+  rr(ctx, x + 8, y + d + 4, w - 16, 11, 5.5); ctx.fillStyle = 'rgba(255,255,255,0.25)'; ctx.fill();
+  const ax = x + 28, ay = y + d + h / 2 - 2;
+  ctx.strokeStyle = '#ffffff'; ctx.fillStyle = '#ffffff'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(ax - 5, ay - 3); ctx.lineTo(ax + 4, ay - 3); ctx.arc(ax + 4, ay + 3, 6, -Math.PI / 2, Math.PI / 2); ctx.lineTo(ax - 4, ay + 9); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(ax - 14, ay - 3); ctx.lineTo(ax - 5, ay - 10); ctx.lineTo(ax - 5, ay + 4); ctx.closePath(); ctx.fill();
+  drawCoin(x + 62, y + d + h / 2, 10, 0);
+  txt(String(UNDO_COST), x + 88, y + d + h / 2 + 1, 20, '#ffffff', null, { depth: 'rgba(0,0,0,0.3)' });
+  ctx.restore();
+  buttons.push({ x, y, w, h: h + 5, action: undoTap, key: 'undo' });
 }
 // golden plate next to the belt bar: gold while the belt stays half empty
 function drawPerfectIcon() {
@@ -1826,7 +1911,7 @@ function drawColumns() {
     for (let j = col.items.length - 1; j >= 0; j--) {
       const it = col.items[j];
       const y = rowY(j) + it.oy;
-      if (y - GRID.item / 2 > GRID.bottom) continue;
+      if (it.hide || y - GRID.item / 2 > GRID.bottom) continue;
       const top = j === 0;
       const z = top ? hoverZ(i) : 0;
       if (top && g.phase === 'play') { ellipse(ctx, cx, y + 19, 30, 9); ctx.fillStyle = 'rgba(255,250,215,0.55)'; ctx.fill(); }
@@ -1899,6 +1984,12 @@ function drawFlyers() {
       drawBody('item', f.type, 0, thick * 0.5, size, 1 + launch, sy * (1 - launch), 0, true);
       drawBody('item', f.type, 0, -thick * 0.5, size, 1 + launch, sy * (1 - launch), 0, c < 0);
       ctx.restore();
+    } else if (f.kind === 'back') { // a sushi flying back to its column
+      const tx = colX(f.col), ty = rowY(0) - 7;
+      const x = lerp(f.x0, tx, e), y = lerp(f.y0, ty, e) - 130 * arc;
+      const size = lerp(f.size0, GRID.item, e) * (1 + 0.5 * arc);
+      drawShadow(x, lerp(f.y0, ty, e) + size * 0.4, size * 0.8 * (1 - 0.4 * arc), size * 0.22, 0.3 * (1 - 0.5 * arc));
+      drawBody('item', f.type, x, y, size, 1, 1, -p * Math.PI * 2);
     } else if (f.kind === 'plate') {
       const P = g.seats[f.seat].pos, b = proj(P.swx, P.swy, 0);
       const tx = b.x, ty = b.y - f.n * PLATE_TH * b.s;
@@ -2015,9 +2106,9 @@ function drawHUD() {
   pill(278, 22, 112, 48, '#5a3519', '#2e1a0b');
   const cs = 1 + (g.coinPop > 0 ? Math.sin(g.coinPop / 0.25 * Math.PI) * 0.22 : 0);
   ctx.save(); ctx.translate(COIN_HUD.x, COIN_HUD.y); ctx.scale(cs, cs); drawCoin(0, 0, 15, 0); ctx.restore();
-  txt(String(coins), 352, 46, coins >= 100000 ? 18 : 22, '#ffe7a0', null, { depth: '#2e1a0b' });
+  txt(String(Math.round(coinsShown)), 352, 46, coins >= 100000 ? 18 : 22, '#ffe7a0', null, { depth: '#2e1a0b' });
   // next orders
-  if (g.phase !== 'ready') {
+  if (g.phase !== 'ready' && g.phase !== 'levels') {
     const x = 398, y = 22, w = 186, h = 48;
     pill(x, y, w, h, '#7a4a26', '#3e2412');
     txt('NEXT', x + 32, y + 25, 16, '#ffe2b0', null, { font: BODY_FONT, weight: '800' });
@@ -2031,7 +2122,10 @@ function drawHUD() {
     if (!q.length) txt('-', x + 122, y + 25, 24, '#ffe2b0', null);
   }
   if (g.phase === 'play') {
-    hudButton(624, 46, 'restart', () => newGame(g.n, true));
+    hudButton(624, 46, 'restart', () => {
+      if (g.taps === 0 || g.restartArm > 0) newGame(g.n, true);
+      else { g.restartArm = 2.5; toast('Tap again to restart'); }
+    });
     hudButton(682, 46, 'sound', toggleSound);
   }
 }
@@ -2079,6 +2173,59 @@ function bigButton(x, y, w, h, label, color, action) {
 
 function startPlay() { ensureAudio(); setPhase('play'); G.idle = 0; }
 
+function smallButton(x, y, w, h, label, action, key) {
+  key = key || label;
+  const d = pressed && pressed.key === key ? 3 : 0;
+  rr(ctx, x, y + 4, w, h, h / 2); ctx.fillStyle = '#d9c3a0'; ctx.fill();
+  rr(ctx, x, y + d, w, h, h / 2); ctx.fillStyle = '#fff6e6'; ctx.fill();
+  ctx.lineWidth = 2.5; ctx.strokeStyle = '#b98a55'; ctx.stroke();
+  txt(label, x + w / 2, y + d + h / 2 + 1, 22, '#7a4a26', null, { font: BODY_FONT, weight: '800' });
+  buttons.push({ x, y, w, h: h + 4, action, key });
+}
+function miniStar(x, y, r, on) {
+  starPath(ctx, x, y + 2, r); ctx.fillStyle = on ? '#b97c0c' : '#c9b597'; ctx.fill();
+  starPath(ctx, x, y, r); ctx.fillStyle = on ? '#ffc934' : '#e3d3b8'; ctx.fill();
+}
+function openLevels() { G.page = Math.floor((G.n - 1) / 20); setPhase('levels'); }
+
+// the level list: best stars and golden plates, tap a level to play it
+function drawLevels(x, y, w, h) {
+  const g = G;
+  txt('Levels', 360, y + 62, 56, '#ffb02e', '#6b3415', { lw: 11, depth: '#6b3415' });
+  miniStar(250, y + 122, 15, true);
+  txt(String(starCount()), 274, y + 124, 26, '#6b3415', null, { align: 'left' });
+  drawPlateShape(398, y + 120, 20, 13, 4, '#b8860b', true);
+  txt(String(goldenCount()), 428, y + 124, 26, '#6b3415', null, { align: 'left' });
+  const per = 20, pages = Math.max(1, Math.ceil(maxLevel / per));
+  g.page = clamp(g.page, 0, pages - 1);
+  const cw = 124, ch = 118, gx = 16, gy = 14, left = 360 - (4 * cw + 3 * gx) / 2, top = y + 162;
+  for (let i = 0; i < per; i++) {
+    const n = g.page * per + 1 + i;
+    const cx = left + (i % 4) * (cw + gx), cy = top + Math.floor(i / 4) * (ch + gy);
+    const open = n <= maxLevel, rec = records[n], key = 'lv' + n;
+    const d = pressed && pressed.key === key ? 3 : 0;
+    rr(ctx, cx, cy + 5, cw, ch, 18); ctx.fillStyle = open ? '#d2b483' : '#d8cfc0'; ctx.fill();
+    rr(ctx, cx, cy + d, cw, ch, 18); ctx.fillStyle = !open ? '#ebe3d6' : n === g.n ? '#ffe7a3' : '#f8e6c6'; ctx.fill();
+    if (open && n === g.n) { ctx.lineWidth = 4; ctx.strokeStyle = '#e07a2f'; ctx.stroke(); }
+    if (!open) { // lock
+      const lx = cx + cw / 2, ly = cy + ch / 2 + 4;
+      ctx.lineWidth = 6; ctx.strokeStyle = '#b3a892';
+      ctx.beginPath(); ctx.arc(lx, ly - 12, 13, Math.PI, 0); ctx.stroke();
+      rr(ctx, lx - 21, ly - 12, 42, 34, 8); ctx.fillStyle = '#b3a892'; ctx.fill();
+      continue;
+    }
+    txt(String(n), cx + cw / 2, cy + d + 44, 40, '#6b3415', null);
+    for (let k = 0; k < 3; k++) miniStar(cx + cw / 2 + (k - 1) * 30, cy + d + 90, 12, !!rec && rec[0] > k);
+    if (rec && rec[1]) drawPlateShape(cx + cw - 22, cy + d + 20, 15, 10, 3, '#b8860b', true);
+    buttons.push({ x: cx, y: cy, w: cw, h: ch + 5, action: () => newGame(n, false), key });
+  }
+  const by = y + h - 116;
+  if (g.page > 0) smallButton(x + 44, by + 14, 110, 52, '<', () => { g.page--; }, 'pgprev');
+  if (g.page < pages - 1) smallButton(x + w - 154, by + 14, 110, 52, '>', () => { g.page++; }, 'pgnext');
+  bigButton(240, by, 240, 76, 'Back', '#43b649', () => setPhase('ready'));
+  if (pages > 1) txt((g.page + 1) + ' / ' + pages, 360, by - 22, 20, '#8a5a32', null, { font: BODY_FONT, weight: '800' });
+}
+
 function drawOverlay() {
   const g = G;
   if (g.phase === 'play') return;
@@ -2086,42 +2233,59 @@ function drawOverlay() {
   ctx.fillRect(VL, VT, VR - VL, VB - VT);
   // the panel swings in, like a card turning toward you
   const t = clamp(g.phaseT / 0.5, 0, 1), e = easeOutBack(t);
-  const box = g.phase === 'ready' ? [70, 170, 580, 800] : g.phase === 'win' ? WIN_BOX : [90, 360, 540, 400];
+  const full = g.n <= 2 || showHelp; // the rules are shown on the first levels, later only if asked
+  const canRescue = g.phase === 'lose' && coins >= RESCUE_COST && freeSushi().length > 0;
+  const box = g.phase === 'ready' ? (full ? [70, 130, 580, 900] : [90, 330, 540, 500])
+    : g.phase === 'levels' ? [50, 120, 620, 1010]
+    : g.phase === 'win' ? WIN_BOX : [90, 340, 540, canRescue ? 540 : 400];
   const [x, y, w, h] = box, cy = y + h / 2;
   ctx.save();
   ctx.globalAlpha = Math.min(1, t * 2.5);
   ctx.translate(360, cy); ctx.scale(0.7 + 0.3 * e, 0.15 + 0.85 * e); ctx.translate(-360, -cy);
   panel(x, y, w, h);
-  if (g.phase === 'ready') {
+  if (g.phase === 'levels') {
+    drawLevels(x, y, w, h);
+  } else if (g.phase === 'ready') {
     txt('Sushi Belt', 360, y + 70, 66, '#ffb02e', '#6b3415', { lw: 13, depth: '#6b3415' });
     txt('Level ' + g.n, 360, y + 136, 36, '#6b3415', null);
     const facts = [['Dishes to serve', String(g.total)], ['Belt space', String(g.cap)]];
     facts.forEach(([label, val], i) => {
-      const fx = x + 50 + i * 250, fy = y + 168;
+      const fx = 360 - 240 + i * 250, fy = y + 168;
       rr(ctx, fx, fy + 4, 230, 74, 16); ctx.fillStyle = '#e2c79c'; ctx.fill();
       rr(ctx, fx, fy, 230, 74, 16); ctx.fillStyle = '#f6e1bf'; ctx.fill();
       txt(val, fx + 115, fy + 28, 34, '#6b3415', null);
       txt(label, fx + 115, fy + 58, 19, '#8a5a32', null, { font: BODY_FONT, weight: '800' });
     });
-    const rules = [
-      'Tap a column. Its top sushi jumps onto the belt.',
-      'Guests take the sushi they ordered.',
-      'Do not fill the belt with sushi nobody wants. If it gets stuck, you lose.',
-      'NEXT shows what the next guests will order.',
-      'Every empty plate pays coins. Serve fast for tips!',
-      'Keep the belt half empty or less to win a golden plate.',
-    ];
-    let ry = y + 286;
-    rules.forEach((r, i) => {
-      circle(ctx, x + 66, ry + 4, 16); ctx.fillStyle = '#b5561c'; ctx.fill();
-      circle(ctx, x + 66, ry + 2, 16); ctx.fillStyle = '#e07a2f'; ctx.fill();
-      txt(String(i + 1), x + 66, ry + 3, 21, '#ffffff', null);
-      ctx.font = '800 21px ' + BODY_FONT;
-      const lines = wrapLines(r, w - 150);
-      lines.forEach((ln, j) => txt(ln, x + 98, ry + j * 28, 21, '#5a3519', null, { font: BODY_FONT, weight: '800', align: 'left' }));
-      ry += Math.max(1, lines.length) * 28 + 15;
-    });
-    bigButton(210, y + h - 118, 300, 80, 'Start', '#43b649', startPlay);
+    if (full) {
+      const rules = [
+        'Tap a column. Its top sushi jumps onto the belt.',
+        'A flag shows which guest gets the sushi.',
+        'Sushi without a flag stay on the belt. If the belt is full of them, you lose.',
+        'NEXT shows what the next guests will order.',
+        'Empty plates pay coins. Serve fast for tips. Coins can take a sushi back.',
+        'Keep the belt half empty or less to win a golden plate.',
+      ];
+      let ry = y + 286;
+      rules.forEach((r, i) => {
+        circle(ctx, x + 66, ry + 4, 16); ctx.fillStyle = '#b5561c'; ctx.fill();
+        circle(ctx, x + 66, ry + 2, 16); ctx.fillStyle = '#e07a2f'; ctx.fill();
+        txt(String(i + 1), x + 66, ry + 3, 21, '#ffffff', null);
+        ctx.font = '800 21px ' + BODY_FONT;
+        const lines = wrapLines(r, w - 150);
+        lines.forEach((ln, j) => txt(ln, x + 98, ry + j * 28, 21, '#5a3519', null, { font: BODY_FONT, weight: '800', align: 'left' }));
+        ry += Math.max(1, lines.length) * 28 + 15;
+      });
+      bigButton(210, y + h - 206, 300, 80, 'Start', '#43b649', startPlay);
+      if (g.n <= 2) smallButton(250, y + h - 94, 220, 50, 'Levels', openLevels);
+      else {
+        smallButton(120, y + h - 94, 230, 50, 'Levels', openLevels);
+        smallButton(370, y + h - 94, 230, 50, 'Hide rules', () => { showHelp = false; G.phaseT = 0.5; });
+      }
+    } else {
+      bigButton(210, y + 284, 300, 80, 'Start', '#43b649', startPlay);
+      smallButton(120, y + h - 94, 230, 50, 'Levels', openLevels);
+      smallButton(370, y + h - 94, 230, 50, 'How to play', () => { showHelp = true; G.phaseT = 0.5; });
+    }
   } else if (g.phase === 'win') {
     txt('Great job!', 360, y + 68, 60, '#ffb02e', '#6b3415', { lw: 12, depth: '#6b3415' });
     txt('Level ' + g.n + ' complete', 360, y + 126, 32, '#6b3415', null);
@@ -2168,7 +2332,7 @@ function drawOverlay() {
         ctx.restore();
       }
       txt('Golden plate!', x + 196, y + 398, 32, '#e0a00c', '#6b3415', { lw: 7, align: 'left', depth: '#6b3415' });
-      txt('Belt stayed half empty.  Total: ' + golden, x + 196, y + 434, 18, '#8a5a32', null, { font: BODY_FONT, weight: '800', align: 'left' });
+      txt('Belt stayed half empty.  Total: ' + goldenCount(), x + 196, y + 434, 18, '#8a5a32', null, { font: BODY_FONT, weight: '800', align: 'left' });
     } else {
       ctx.save(); ctx.globalAlpha *= 0.55;
       drawPlateShape(x + 140, y + 406, 40, 26, 8, '#8a8f96', false);
@@ -2176,18 +2340,21 @@ function drawOverlay() {
       txt('No golden plate', x + 196, y + 398, 28, '#8a5a32', null, { align: 'left' });
       txt('Keep the belt half empty next time.', x + 196, y + 432, 18, '#8a5a32', null, { font: BODY_FONT, weight: '800', align: 'left' });
     }
-    bigButton(190, y + h - 170, 340, 80, 'Next level', '#43b649', () => newGame(g.n + 1, false));
-    const ax = 270, ay = y + h - 50;
-    rr(ctx, ax, ay - 24, 180, 48, 24); ctx.lineWidth = 2.5; ctx.strokeStyle = 'rgba(138,90,50,0.5)'; ctx.stroke();
-    txt('Play again', 360, ay, 24, '#8a5a32', null, { font: BODY_FONT, weight: '800' });
-    buttons.push({ x: ax, y: ay - 24, w: 180, h: 48, action: () => newGame(g.n, true), key: 'again' });
+    bigButton(190, y + h - 188, 340, 80, 'Next level', '#43b649', () => newGame(g.n + 1, false));
+    smallButton(140, y + h - 82, 210, 50, 'Play again', () => newGame(g.n, true));
+    smallButton(370, y + h - 82, 210, 50, 'Levels', openLevels);
   } else if (g.phase === 'lose') {
     txt('Belt is stuck!', 360, y + 72, 56, '#ff6b4a', '#6b3415', { lw: 12, depth: '#6b3415' });
     ctx.font = '800 24px ' + BODY_FONT;
     const lines = wrapLines('No guest wants the sushi on the belt, and there is no room for more.', w - 100);
     lines.forEach((ln, j) => txt(ln, 360, y + 150 + j * 32, 24, '#5a3519', null, { font: BODY_FONT, weight: '800' }));
     txt('Served ' + g.served + ' of ' + g.total, 360, y + 150 + lines.length * 32 + 20, 26, '#8a5a32', null);
-    bigButton(190, y + h - 120, 340, 80, 'Try again', '#43b649', () => newGame(g.n, true));
+    if (canRescue) { // pay coins: the newest sushi go back to their columns and you play on
+      bigButton(130, y + 286, 460, 80, 'Take back ' + RESCUE_COUNT + ' sushi', '#f08a24', rescue);
+      drawCoin(264, y + 400, 13, 0);
+      txt('Costs ' + RESCUE_COST + ' coins. You have ' + coins + '.', 286, y + 401, 21, '#8a5a32', null, { font: BODY_FONT, weight: '800', align: 'left' });
+      smallButton(250, y + h - 96, 220, 52, 'Try again', () => newGame(g.n, true));
+    } else bigButton(190, y + h - 120, 340, 80, 'Try again', '#43b649', () => newGame(g.n, true));
   }
   ctx.restore();
 }
@@ -2256,7 +2423,7 @@ function onTap(x, y) {
     }
   }
   if (G.phase !== 'play') return;
-  if (y >= GRID.top - 40 && x >= GRID.x && x <= GRID.x + GRID.w) {
+  if (y >= GRID.top - 12 && x >= GRID.x && x <= GRID.x + GRID.w) {
     const i = Math.floor((x - GRID.x) / (GRID.w / G.cols.length));
     tapColumn(clamp(i, 0, G.cols.length - 1));
   }
@@ -2273,11 +2440,13 @@ window.addEventListener('keydown', e => {
   if (e.key >= '1' && e.key <= '9') { ensureAudio(); tapColumn(parseInt(e.key, 10) - 1); }
   else if (e.key === 'r' || e.key === 'R') { newGame(g.n, true); }
   else if (e.key === 'm' || e.key === 'M') { toggleSound(); }
+  else if ((e.key === 'u' || e.key === 'U') && g.phase === 'play') { undoTap(); }
+  else if (e.key === 'Escape' && g.phase === 'levels') { setPhase('ready'); }
   else if ((e.key === 'Enter' || e.key === ' ') && g.phase !== 'play') {
     e.preventDefault();
     if (g.phase === 'ready') startPlay();
     else if (g.phase === 'win') newGame(g.n + 1, false);
-    else newGame(g.n, true);
+    else if (g.phase === 'lose') newGame(g.n, true);
   }
 });
 
@@ -2321,7 +2490,7 @@ const hot = window.claude && window.claude.hot;
 if (hot && hot.ready) hot.ready(start); else start((hot && hot.data) || {});
 
 // Small test hook (used by automated checks)
-window.__sushiBelt = { body, solve, planWorks, startState, copyState, consume, applyMove, realModel, get game() { return G; }, tapColumn, newGame, generateLevel, hintColumn, startPlay, step: update, draw: render, beltUsed };
+window.__sushiBelt = { takeBack, undoTap, freeSushi, get coins() { return coins; }, set coins(v) { coins = v; coinsShown = v; }, get records() { return records; }, get maxLevel() { return maxLevel; }, set maxLevel(v) { maxLevel = v; }, body, solve, planWorks, startState, copyState, consume, applyMove, realModel, get game() { return G; }, tapColumn, newGame, generateLevel, hintColumn, startPlay, step: update, draw: render, beltUsed };
 })();
 </script>
 </body>

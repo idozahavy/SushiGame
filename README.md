@@ -25,9 +25,19 @@ It runs in the browser. No install, no build step: it is one file, `index.html`.
 - **Golden finish:** the last dish of each level plays in slow motion, the camera zooms in,
   and it ends with a golden flash.
 
-Coins and golden plates are saved in the browser.
+- **Take back (uses coins):** the orange button next to the belt bar costs 15 coins and puts
+  the newest sushi without a flag back on top of its column. If the belt gets stuck you can
+  pay 60 coins to take back 6 sushi and keep playing.
+- **Levels:** the level list shows your best stars and golden plates for every level, and lets
+  you replay any level you have reached.
+- While sushi with flags are travelling and you are not tapping, the belt runs faster, so you
+  wait less.
+- The restart button asks for a second tap, so you do not lose a level by accident.
 
-Keyboard: `1`–`5` tap a column, `R` restarts the level, `M` turns sound on or off, `Enter` presses the button on a panel.
+Coins, your level, best stars and golden plates are saved in the browser.
+
+Keyboard: `1`–`5` tap a column, `U` takes a sushi back, `R` restarts the level, `M` turns sound
+on or off, `Enter` presses the main button on a panel.
 
 ## What it looks like
 
@@ -68,7 +78,9 @@ Levels never run out. Each level is made from a fixed seed, so level 10 is the s
 
 Tested: the solver check passes for levels 1–300, and a bot playing the real game this patient
 way won levels 1–100 with the golden plate (with different start times and random pauses).
-Run the check yourself: `node tests/golden-plate-check.js 1 40 2` (needs Playwright with Chromium).
+Run the checks yourself (they need Playwright with Chromium):
+`node tests/golden-plate-check.js 1 40 2` and `node tests/features-check.js`
+(take back, rescue, coins, saved records, level list).
 
 Your current level and the sound setting are saved in the browser.
 
